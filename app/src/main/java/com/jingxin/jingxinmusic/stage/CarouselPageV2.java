@@ -250,6 +250,17 @@ public class CarouselPageV2 extends StandardPageBase {
         }
     }
 
+    /**
+     * 覆写基类：基类直接调 layoutLandscapeImpl（会把标题设到页面顶部 topBarBelow），
+     * 不经 applyCarouselGeometry 修正。改为调 layout() 确保标题落位封面下方。
+     * enter→refreshLyricSizes 和 onResume→refreshLyricSizes 都走此路径。
+     */
+    @Override
+    protected void relayoutForScaleRefresh() {
+        if (lastWidth <= 0 || lastHeight <= 0) return;
+        layout(lastWidth, lastHeight);
+    }
+
     /** 歌词模式锁定（镜像旧 CarouselPage.enter 歌词分支） */
     private void lockLyricMode(boolean landscape) {
         LyricView ly = landscape ? lyricL : lyric;
@@ -285,6 +296,14 @@ public class CarouselPageV2 extends StandardPageBase {
         syncRail(carouselLmL, carouselAdapterL, idx, force);
         carouselAdapter.refreshSway();
         carouselAdapterL.refreshSway();
+        // 自动切歌后 RecyclerView 重排可能连带父容器重排，标题位置需重申兜底
+        if (h.isLandscapeMode && lastWidth > 0 && lastHeight > 0 && isPageActive()) {
+            carouselL.post(() -> {
+                if (isPageActive() && lastWidth > 0 && lastHeight > 0) {
+                    applyCarouselGeometry(lastWidth, lastHeight);
+                }
+            });
+        }
     }
 
     /** 轨道定位：列表变化/未布局→直接居中；否则平滑滚到当前曲（走最近方向） */

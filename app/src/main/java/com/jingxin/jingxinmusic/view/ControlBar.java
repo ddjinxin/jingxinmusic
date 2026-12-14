@@ -95,7 +95,7 @@ public class ControlBar extends LinearLayout {
         int bottomBtnSize = (int) (actHeight * rBack * aspectFactor);
         int prevNextBtnSize = (int) (actHeight * rPrevNext * aspectFactor);
         int playBtnSize = (int) (actHeight * rPlayBig * aspectFactor);
-        // 玻璃胶囊尺寸不动：44x40 比例，原始键高
+        // 玻璃胶囊尺寸：44x40 比例，高度=播放键高
         int glassW = (int) (playBtnSize * 44f / 40f);
         int glassH = playBtnSize;
         btnPlayPauseGlass.post(() -> {
@@ -142,13 +142,23 @@ public class ControlBar extends LinearLayout {
         resizeButton(R.id.history_button, iconSizeBack, iconPad8);
         resizeButton(R.id.mode_button, iconSizeBack, iconPad8);
         resizeButton(R.id.download_button, iconSizeBack, iconPad8);
-        // ControlBar 自身高度锁定为原始 wrap 基准（最大占位=播放键原高度），按钮超界不撑高
+        // ControlBar 自身高度锁定为当前播放键高度（按钮超界不撑高）。
+        // 必须无条件写当前值：旧实现 if(getHeight()>play) 只调小不调大，
+        // 横→竖旋转后条高停留在横屏小值，竖屏玻璃（更大）居中后底缘被裁——横转竖截断的根因
         post(() -> {
-            if (getHeight() > layoutPlay) {
-                android.view.ViewGroup.LayoutParams sp = getLayoutParams();
+            android.view.ViewGroup.LayoutParams sp = getLayoutParams();
+            if (sp.height != layoutPlay) {
                 sp.height = layoutPlay;
                 setLayoutParams(sp);
             }
+            int[] a = new int[2]; getLocationOnScreen(a);
+            int[] b = new int[2]; btnPlayPauseGlass.getLocationOnScreen(b);
+            android.util.Log.d("GeoBar", "screenH=" + getRootView().getHeight()
+                    + " barTop=" + a[1] + " barH=" + getHeight() + " barBottom=" + (a[1] + getHeight())
+                    + " playTop=" + btnPlayPause.getTop() + " playH=" + btnPlayPause.getHeight()
+                    + " glassTop=" + b[1] + " glassH=" + btnPlayPauseGlass.getHeight()
+                    + " glassBottom=" + (b[1] + btnPlayPauseGlass.getHeight())
+                    + " rootBottomInset=" + 0);
         });
     }
 

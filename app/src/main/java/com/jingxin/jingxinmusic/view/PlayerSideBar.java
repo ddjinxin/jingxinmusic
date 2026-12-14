@@ -106,6 +106,9 @@ public class PlayerSideBar extends LinearLayout {
         btnSearch.setImageResource(R.drawable.ic_lyric_search);
         btnSpectrum.setImageResource(R.drawable.ic_spectrum);
         btnOutfit.setImageResource(R.drawable.ic_outfit);
+        // 装扮键整体缩小 10%（键框/热区不变，仅视觉缩径）
+        btnOutfit.setScaleX(0.9f);
+        btnOutfit.setScaleY(0.9f);
 
         btnBack.setOnClickListener(v -> { if (listener != null) listener.onBack(); });
         btnEffect.setOnClickListener(v -> { if (listener != null) listener.onEffect(btnEffect); });
