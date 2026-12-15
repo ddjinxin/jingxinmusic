@@ -21,7 +21,9 @@ import com.jingxin.jingxinmusic.util.BlurUtil;
 import com.jingxin.jingxinmusic.util.CoverColorExtractor;
 import com.jingxin.jingxinmusic.util.ThemeColors;
 import com.jingxin.jingxinmusic.view.AuroraGradientView;
+import com.jingxin.jingxinmusic.view.BackdropViewBase;
 import com.jingxin.jingxinmusic.view.FogBackdropView;
+import com.jingxin.jingxinmusic.view.PolarBackdropView;
 import com.jingxin.jingxinmusic.view.CircleCoverReflectionView;
 import com.jingxin.jingxinmusic.view.ControlBar;
 import com.jingxin.jingxinmusic.view.LyricView;
@@ -129,6 +131,7 @@ public class StandardPageBase extends StagePage {
     // 横屏视图（_land 后缀 XML，独立实例）
     private AuroraGradientView auroraL; private ImageView blurBgL;
     private FogBackdropView fog, fogL;
+    private PolarBackdropView polar, polarL;
     private View darkMaskL, hideTouchLayerL;
     protected FrameLayout coverCol;
     protected RotatingCoverView coverL;
@@ -192,13 +195,17 @@ public class StandardPageBase extends StagePage {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         bindPortrait(inflater.getContext());
         bindLandscape(inflater.getContext());
-        // 烟雾背景：代码动态挂到双 root 底层（index 0 最底，不动 XML）
+        // 烟雾/极光背景：代码动态挂到双 root 底层（index 0 最底，不动 XML）
         fog = new FogBackdropView(portraitRoot.getContext(), h.spectrumView);
         fogL = new FogBackdropView(landscapeRoot.getContext(), h.spectrumView);
-        ((ViewGroup) portraitRoot).addView(fog, 0, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        ((ViewGroup) landscapeRoot).addView(fogL, 0, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        polar = new PolarBackdropView(portraitRoot.getContext(), h.spectrumView);
+        polarL = new PolarBackdropView(landscapeRoot.getContext(), h.spectrumView);
+        for (BackdropViewBase v : backdrops()) {
+            boolean portrait = v == fog || v == polar;
+            ((ViewGroup) (portrait ? portraitRoot : landscapeRoot)).addView(v, 0,
+                    new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
         // 页面长按=添加到歌单（空白区）；拼贴页覆写关闭
         if (enablePageLongPress()) {
             portraitRoot.setOnLongClickListener(pageLongPress);
@@ -660,11 +667,33 @@ public class StandardPageBase extends StagePage {
         }
     }
 
-    /** 烟雾底色刷新：延到下一帧再读主题主色——封面双色广播先于主色写入，
-     *  同帧直接读会拿到上一首的色（切歌后雾不换色，旋屏重建才刷新），侧栏刷新同此道理 */
+    /** 动态背景四实例：竖/横 × 烟雾/极光 */
+    private BackdropViewBase[] backdrops() {
+        return new BackdropViewBase[]{fog, fogL, polar, polarL};
+    }
+
+    /** 藏起全部动态背景 */
+    private void hideBackdrops() {
+        for (BackdropViewBase v : backdrops()) v.setVisibility(View.GONE);
+    }
+
+    /** 高亮皮肤（烟雾=2 / 极光=3）的渲染器上屏并同步状态，另一组藏起 */
+    private void showBackdrop() {
+        for (BackdropViewBase v : backdrops()) {
+            boolean isPolar = v instanceof PolarBackdropView;
+            v.setVisibility(isPolar == (bgSkinMode == 3) ? View.VISIBLE : View.GONE);
+            v.setPlaying(playing);
+            v.setHostResumed(bgHostResumed);
+            v.setNight(night);
+            v.setDominant(com.jingxin.jingxinmusic.util.ThemeColors.getDominantColor());
+        }
+    }
+
+    /** 动态背景底色刷新：延到下一帧再读主题主色——封面双色广播先于主色写入，
+     *  同帧直接读会拿到上一首的色（切歌后背景不换色，旋屏重建才刷新），侧栏刷新同此道理 */
     private void refreshFogTint() {
-        for (FogBackdropView f : new FogBackdropView[]{fog, fogL}) {
-            f.post(() -> f.setDominant(com.jingxin.jingxinmusic.util.ThemeColors.getDominantColor()));
+        for (BackdropViewBase v : backdrops()) {
+            v.post(() -> v.setDominant(com.jingxin.jingxinmusic.util.ThemeColors.getDominantColor()));
         }
     }
 
@@ -701,20 +730,14 @@ public class StandardPageBase extends StagePage {
     private void applyBackgroundState() {
         ImageView[] blurs = {blurBg, blurBgL};
         if (dynamicSkin) {
-            if (bgSkinMode == 2) {
-                // 烟雾：雾自任背景——光晕/模糊/遮罩全藏（继承光晕前景规则，背景层换渲染器）
+            if (bgSkinMode >= 2) {
+                // 烟雾/极光：自任背景——光晕/模糊/遮罩全藏（继承光晕前景规则，背景层换渲染器）
                 for (AuroraGradientView a : new AuroraGradientView[]{aurora, auroraL}) {
                     a.setVisibility(View.GONE);
                 }
                 for (ImageView b : blurs) b.setVisibility(View.GONE);
                 setNightMask(View.GONE);
-                for (FogBackdropView f : new FogBackdropView[]{fog, fogL}) {
-                    f.setVisibility(View.VISIBLE);
-                    f.setPlaying(playing);
-                    f.setHostResumed(bgHostResumed);
-                    f.setNight(night);
-                    f.setDominant(com.jingxin.jingxinmusic.util.ThemeColors.getDominantColor());
-                }
+                showBackdrop();
             } else {
             // 光晕非沉浸：光晕带底色全屏作为页面背景；模糊/遮罩全藏（AuroraBackgroundSkin:76-84）
             for (AuroraGradientView a : new AuroraGradientView[]{aurora, auroraL}) {
@@ -729,18 +752,14 @@ public class StandardPageBase extends StagePage {
             }
             for (ImageView b : blurs) b.setVisibility(View.GONE);
             setNightMask(View.GONE);
-            for (FogBackdropView f : new FogBackdropView[]{fog, fogL}) {
-                f.setVisibility(View.GONE);
-            }
+            hideBackdrops();
             }
         } else {
             // 默认皮肤非沉浸：白天=模糊0.5+日间白色提亮滤镜；夜间=模糊0.6+nightOverlay 遮罩
             for (AuroraGradientView a : new AuroraGradientView[]{aurora, auroraL}) {
                 a.setVisibility(View.GONE);
             }
-            for (FogBackdropView f : new FogBackdropView[]{fog, fogL}) {
-                f.setVisibility(View.GONE);
-            }
+            hideBackdrops();
             float blurAlpha = night ? 0.6f : 0.5f;
             int blurVis = hasCoverImage ? View.VISIBLE : View.GONE;
             for (ImageView b : blurs) {
@@ -775,9 +794,8 @@ public class StandardPageBase extends StagePage {
         spectrumL.setPlaying(isPlaying);
         spectrumRing.setPlaying(isPlaying);
         spectrumRingL.setPlaying(isPlaying);
-        if (dynamicSkin && bgSkinMode == 2) {
-            fog.setPlaying(isPlaying);
-            fogL.setPlaying(isPlaying);
+        if (dynamicSkin && bgSkinMode >= 2) {
+            for (BackdropViewBase v : backdrops()) v.setPlaying(isPlaying);
         }
         if (isPlaying) {
             if (cover.getVisibility() == View.VISIBLE) cover.startRotation();

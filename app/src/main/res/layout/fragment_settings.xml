@@ -370,7 +370,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="36dp"
                 android:orientation="horizontal"
-                android:weightSum="3">
+                android:weightSum="4">
 
                 <TextView
                     android:id="@+id/bg_skin_tab_0"
@@ -403,6 +403,18 @@
                     android:layout_weight="1"
                     android:gravity="center"
                     android:text="烟雾"
+                    android:textSize="12sp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:background="?attr/selectableItemBackgroundBorderless" />
+
+                <TextView
+                    android:id="@+id/bg_skin_tab_3"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:text="极光"
                     android:textSize="12sp"
                     android:clickable="true"
                     android:focusable="true"

@@ -2409,10 +2409,10 @@ public class PlayerFragment extends BaseFloatFragment {
     }
 
     /**
-     * 动态皮肤（双色光晕/烟雾）是否生效（所有封面模式均生效，包括沉浸模式）
+     * 动态皮肤（双色光晕/烟雾/极光）是否生效（所有封面模式均生效，包括沉浸模式）
      */
     private boolean isDynamicSkinActive() {
-        return bgSkinMode == 1 || bgSkinMode == 2;
+        return bgSkinMode != 0;
     }
 
     private void updateThemeUI() {
