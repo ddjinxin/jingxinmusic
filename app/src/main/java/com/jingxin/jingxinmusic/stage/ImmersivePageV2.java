@@ -763,7 +763,7 @@ public class ImmersivePageV2 extends StagePage {
         controlL.applyBottomMargin(Math.max(8, (int) (height * 0.01f)) + h.systemBottomInset);
 
         int infoWidth = (int) (width * 0.55f);
-        int topBarBelow = h.systemTopInset + (int) (h.density * 8); // 侧边栏化：内容从屏顶起
+        int topBarBelow = h.systemTopInset + (int) (h.density * 20); // 侧边栏化：内容从屏顶起（歌名顶距 20dp）
         titleL.applyScene(new SongTitleBar.TitleScene(
                 infoWidth * 0.048f
                         * SongTitleBar.titleScale(titleL.getContext(), true),

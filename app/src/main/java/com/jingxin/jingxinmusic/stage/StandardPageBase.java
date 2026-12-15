@@ -865,13 +865,14 @@ public class StandardPageBase extends StagePage {
         controlL.applyGeometry(height, width, true);
         controlL.applyBottomMargin(Math.max(8, (int) (height * 0.01f)) + h.systemBottomInset);
 
-        // 标题：侧边栏化后顶栏不再占顶部，内容从屏顶（系统栏+8dp）起，字号 0.048×65%宽；乘用户歌名档位（横屏键）
+        // 标题：侧边栏化后顶栏不再占顶部，内容从屏顶（系统栏+20dp）起，字号 0.048×65%宽；乘用户歌名档位（横屏键）
         int infoWidth = (int) (width * 0.65f);
         int topBarBelow = h.systemTopInset + (int) (h.density * 8);
+        int titleTop = h.systemTopInset + (int) (h.density * 20);
         titleL.applyScene(new SongTitleBar.TitleScene(
                 infoWidth * 0.048f
                         * SongTitleBar.titleScale(titleL.getContext(), true),
-                0.7f, topBarBelow, true));
+                0.7f, titleTop, true));
 
         // 封面：70%×右栏宽；居中基准=屏顶起的可视区（侧边栏悬浮左缘不占位）
         int rightPanelWidth = (int) (width * 0.35f);

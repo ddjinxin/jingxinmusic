@@ -114,15 +114,43 @@ public class GalleryPageV2 extends StandardPageBase {
                 () -> applyRailTransforms(lm)); // 尺寸变化后重刷变换
         // 布局管理器重排/补位完成即刷新变换（不依赖 VTO，见 setRelayoutListener 注释）
         lm.setRelayoutListener(() -> applyRailTransforms(lm));
-        // 跨窗口重挂兜底：乐酷悬浮剥离/回挂 fragment_container 时旧窗口 VTO
-        // 监听全部失效，回到任一窗口后立即按当前几何重刷一次
+        // 无定位请求的空白/重建首帧：按当前播放曲居中，不回落到列表第 0 项
+        lm.setCenterProvider(() -> a.toLoopPosition(currentIndex));
+        // 跨窗口重挂兜底：乐酷悬浮/分屏剥离、回挂 fragment_container 时旧窗口 VTO
+        // 监听全部失效；重挂后除重刷变换外，还要把数据与居中拉回当前播放曲——
+        // 分屏下页面重建/错过切歌广播时，否则封面墙会停在旧队列或队列开头
         rv.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override public void onViewAttachedToWindow(View v) {
-                v.post(() -> applyRailTransforms(lm));
+                v.post(() -> {
+                    healRailOnAttach();
+                    applyRailTransforms(lm);
+                });
             }
             @Override public void onViewDetachedFromWindow(View v) {
             }
         });
+    }
+
+    /**
+     * 重挂/重建后的自愈：先按播放服务的最新队列刷一次（能补上错过的切歌广播），
+     * 队列尚未就绪（分屏重建时 bindService 回调未到）则短重试几次，就绪即止。
+     */
+    private void healRailOnAttach() {
+        if (!pageActive || adapter == null) return;
+        syncPlaylistPosition();
+        if (adapter.getRealCount() > 0) return;
+        retrySync(0);
+    }
+
+    /** 队列晚到兑底：300ms×4 次，拿到列表即止（同歌词效果页分屏重建的重试窗口） */
+    private void retrySync(int attempt) {
+        if (attempt >= 4 || !pageActive || gallery == null) return;
+        if (adapter != null && adapter.getRealCount() > 0) return;
+        gallery.postDelayed(() -> {
+            if (!pageActive || adapter == null) return;
+            syncPlaylistPosition();
+            retrySync(attempt + 1);
+        }, 300L);
     }
 
     /** 对已挂载的每个封面按相对中心偏移应用 3D 变换 */
@@ -283,6 +311,9 @@ public class GalleryPageV2 extends StandardPageBase {
         titleL.setTitleVisible(false);
         lockLyricMode(landscape);
         syncPlaylistPosition();
+        // 进入时队列尚未就绪（分屏/悬浮重建后 bindService 回调未到）：短重试补灌，
+        // 否则封面墙停在空/旧状态，等不到任何广播就成了"与当前列表脱节"的墙
+        if (adapter != null && adapter.getRealCount() == 0) retrySync(0);
     }
 
     private void lockLyricMode(boolean landscape) {
@@ -301,6 +332,15 @@ public class GalleryPageV2 extends StandardPageBase {
             if (ly.getDisplayMode() == LyricView.DisplayMode.FULL) {
                 ly.setDisplayMode(LyricView.DisplayMode.MULTI_LINE);
             }
+        }
+    }
+
+    @Override
+    public void setHostResumed(boolean resumed) {
+        super.setHostResumed(resumed);
+        // 分屏/车机 stop→start 循环频繁：回前台时封面墙仍是空（重建后 binder 晚到），补一次同步
+        if (resumed && pageActive && adapter != null && adapter.getRealCount() == 0) {
+            healRailOnAttach();
         }
     }
 

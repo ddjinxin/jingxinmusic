@@ -44,6 +44,16 @@ public class GalleryLayoutManager extends RecyclerView.LayoutManager
         void onSelected(@NonNull View view, int position);
     }
 
+    /**
+     * 首帧/重挂后无定位请求时的默认居中位置来源。
+     * 页面注入"当前播放曲"的循环位置：轨道没有子项又没有 pendingCenter 时按它居中，
+     * 绝不回落到列表第 0 项——否则乐酷分屏等场景下视图树重挂/页面重建后，
+     * 封面墙会停在队列开头，与当前正在播放的列表脱节。
+     */
+    public interface CenterProvider {
+        int defaultCenterPosition();
+    }
+
     // ---- 状态 ----
     /** 轨道原点：当前挂载序列里最小位置对应的数据项 */
     private int originPosition = 0;
@@ -56,6 +66,7 @@ public class GalleryLayoutManager extends RecyclerView.LayoutManager
     private ItemDimension dimension;
     private SelectListener selectListener;
     private Runnable relayoutListener;
+    private @Nullable CenterProvider centerProvider;
 
     /** 初始定位请求（首次布局后消费一次） */
     private int pendingCenter = RecyclerView.NO_POSITION;
@@ -93,6 +104,11 @@ public class GalleryLayoutManager extends RecyclerView.LayoutManager
      */
     public void setRelayoutListener(@Nullable Runnable listener) {
         this.relayoutListener = listener;
+    }
+
+    /** 注入默认居中位置来源（页面给"当前播放曲"位置，见 CenterProvider 注释） */
+    public void setCenterProvider(@Nullable CenterProvider provider) {
+        this.centerProvider = provider;
     }
 
     /** 请求把 position 居中（无动画，立即重排） */
@@ -162,8 +178,9 @@ public class GalleryLayoutManager extends RecyclerView.LayoutManager
         if (itemWidth <= 0 || contentWidth() <= 0 || contentHeight() <= 0) return;
 
         if (getChildCount() == 0 && pendingCenter == RecyclerView.NO_POSITION) {
-            // 首帧无定位请求：第 0 项居中
-            pendingCenter = 0;
+            // 首帧/重挂/重建无定位请求：按页面给的当前播放位置居中（无注入才回落第 0 项）
+            pendingCenter = centerProvider != null ? centerProvider.defaultCenterPosition() : 0;
+            if (pendingCenter < 0) pendingCenter = 0;
         }
         boolean hasPending = pendingCenter != RecyclerView.NO_POSITION;
         if (hasPending) {
