@@ -1871,6 +1871,20 @@ public class SpectrumView extends View {
     }
 
     /**
+     * 低频段均值（0~1，按当帧峰值归一）——供动态背景 bass 驱动；无数据返回 0
+     */
+    public float getBassLevel() {
+        if (targetBarHeights == null || currentCount <= 0) return 0f;
+        float max = 0f;
+        for (float v : targetBarHeights) if (v > max) max = v;
+        if (max <= 0f) return 0f;
+        int n = Math.min(6, currentCount);
+        float s = 0f;
+        for (int i = 0; i < n; i++) s += targetBarHeights[i];
+        return (s / n) / max;
+    }
+
+    /**
      * 获取竖条模式实际需要的 FFT 频段数
      * 圆环模式返回 RING_INPUT_COUNT（匹配原版SAMPLE_SIZE=256），以便 scope 生效
      */

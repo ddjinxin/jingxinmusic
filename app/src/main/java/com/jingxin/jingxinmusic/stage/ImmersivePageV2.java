@@ -15,6 +15,7 @@ import com.jingxin.jingxinmusic.player.PlayerStateHub;
 import com.jingxin.jingxinmusic.util.CoverColorExtractor;
 import com.jingxin.jingxinmusic.util.ThemeColors;
 import com.jingxin.jingxinmusic.view.AuroraGradientView;
+import com.jingxin.jingxinmusic.view.FogBackdropView;
 import com.jingxin.jingxinmusic.view.ControlBar;
 import com.jingxin.jingxinmusic.view.ImmersiveOverlayView;
 import com.jingxin.jingxinmusic.view.LandscapeGradientOverlay;
@@ -50,6 +51,7 @@ public class ImmersivePageV2 extends StagePage {
     private ImmersiveOverlayView mask;     // 主色渐变遮罩（43%以下实底）
     private View dark, hideTouch, infoFlow;
     private AuroraGradientView aurora;
+    private FogBackdropView fog;
     private SongTitleBar title;
     private LyricView lyric;
     private SpectrumView spectrum;
@@ -59,6 +61,7 @@ public class ImmersivePageV2 extends StagePage {
 
     // 横屏
     private AuroraGradientView auroraL;
+    private FogBackdropView fogL;
     private ImmersiveOverlayView maskL;     // 横屏遮罩：左侧65%主色实底承担背景
     private LandscapeGradientOverlay gradientL;
     private View darkL, hideTouchL, infoFlowL;
@@ -80,7 +83,9 @@ public class ImmersivePageV2 extends StagePage {
     private PlayerStateHub.CoverColorObserver coverColorObserver;
     private PlayerStateHub.LyricObserver lyricObserver;
 
-    private boolean night, auroraSkin, playing, controlsHidden;
+    private boolean night, dynamicSkin, playing, controlsHidden;
+    private boolean bgHostResumed = true;
+    private int bgSkinMode = 0;
     /** 页面是否已激活（横竖切换重入不重复收起侧栏） */
     private boolean pageActive;
 
@@ -148,6 +153,13 @@ public class ImmersivePageV2 extends StagePage {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         bindPortrait(inflater.getContext());
         bindLandscape(inflater.getContext());
+        // 烟雾背景：代码动态挂到双 root 底层（index 0 最底，不动 XML）
+        fog = new FogBackdropView(portraitRoot.getContext(), h.spectrumView);
+        fogL = new FogBackdropView(landscapeRoot.getContext(), h.spectrumView);
+        ((ViewGroup) portraitRoot).addView(fog, 0, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        ((ViewGroup) landscapeRoot).addView(fogL, 0, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         // 页面长按=添加到歌单
         portraitRoot.setOnLongClickListener(pageLongPress);
         landscapeRoot.setOnLongClickListener(pageLongPress);
@@ -302,7 +314,8 @@ public class ImmersivePageV2 extends StagePage {
         syncControlExtras();
 
         night = hb.isNightMode();
-        auroraSkin = hb.getBgSkinMode() == 1;
+        dynamicSkin = hb.getBgSkinMode() != 0;
+        bgSkinMode = hb.getBgSkinMode();
         playing = hb.isPlaying();
         if (actions != null) applyControlsHidden(actions.isControlsHidden());
         // 歌词字号档位可能刚在设置页改过：进页重算一次
@@ -361,10 +374,11 @@ public class ImmersivePageV2 extends StagePage {
         unsubscribeHub();
         PlayerStateHub hb = hubRef();
         stateObserver = state -> {
-            boolean skinChanged = (state.bgSkinMode == 1) != auroraSkin;
+            boolean skinChanged = (state.bgSkinMode != 0) != dynamicSkin;
             boolean nightChanged = state.nightMode != night;
             night = state.nightMode;
-            auroraSkin = state.bgSkinMode == 1;
+            dynamicSkin = state.bgSkinMode != 0;
+            bgSkinMode = state.bgSkinMode;
             playing = state.playing;
             // 电台：直播流无歌词，抑制空提示（不显示"暂无歌词"）
             boolean radio = state.song != null
@@ -389,6 +403,8 @@ public class ImmersivePageV2 extends StagePage {
             coverColorsTop = top;
             coverColorsBottom = bottom;
             applyBackgroundState();
+            // 烟雾：主色同帧稍后写入，延一帧再读（否则雾停在上一首的色）
+            refreshFogTint();
             applySpectrumTint();
             applyLyricHighlight();
             // 侧边栏渐变随封面主色刷新（主色同帧稍后更新，post 下一帧取新值）
@@ -473,9 +489,22 @@ public class ImmersivePageV2 extends StagePage {
 
     // ===== 遮罩/渐变体系（非光晕=主色；光晕=光晕底色）=====
 
+    /** 烟雾底色刷新：延到下一帧再读主题主色——封面双色广播先于主色写入，
+     *  同帧直接读会拿到上一首的色（切歌后雾不换色，旋屏重建才刷新），侧栏刷新同此道理 */
+    private void refreshFogTint() {
+        for (FogBackdropView f : new FogBackdropView[]{fog, fogL}) {
+            f.post(() -> f.setDominant(com.jingxin.jingxinmusic.util.ThemeColors.getDominantColor()));
+        }
+    }
+
     /** 横屏渐变过渡层/封面边缘前景的取色（与 ImmersiveOverlayView.getOverlayColor 同公式：夜间=主色，白天=主色偏浅蓝50%）；光晕=光晕底色 */
     private int effectiveMaskColor() {
-        if (auroraSkin) {
+        if (dynamicSkin) {
+            if (bgSkinMode == 2) {
+                // 烟雾沉浸：渐变带/遮罩取雾的深处色（与侧边栏同源主色派生，分日夜）
+                return coverColorsTop != 0 ? FogBackdropView.deepOf(com.jingxin.jingxinmusic.util.ThemeColors.getDominantColor(), night)
+                        : (night ? AuroraGradientView.BG_NIGHT : AuroraGradientView.BG_DAY);
+            }
             return night ? AuroraGradientView.BG_NIGHT : AuroraGradientView.BG_DAY;
         }
         int dominant = dominantColor != 0 ? dominantColor : coverColorsTop;
@@ -495,20 +524,40 @@ public class ImmersivePageV2 extends StagePage {
     }
 
     private void applyBackgroundState() {
-        if (auroraSkin) {
-            // 光晕沉浸：横竖两套（镜像 AuroraBackgroundSkin 沉浸分支）
-            int auroraBg = night ? AuroraGradientView.BG_NIGHT : AuroraGradientView.BG_DAY;
-            portraitRoot.setBackgroundColor(auroraBg);
-            landscapeRoot.setBackgroundColor(auroraBg);
-            boolean hasColors = coverColorsTop != 0 || coverColorsBottom != 0;
-            // 光晕 View：透明底整屏叠加（横屏在封面之上；竖屏在遮罩之上）
-            for (AuroraGradientView a : new AuroraGradientView[]{aurora, auroraL}) {
-                a.setNightMode(night);
-                a.setTransparentBackground(true);
-                a.setVisibility(View.VISIBLE);
-                if (hasColors) a.setColors(coverColorsTop, coverColorsBottom);
+        if (dynamicSkin) {
+            // 光晕/烟雾沉浸：横竖两套（镜像 AuroraBackgroundSkin 沉浸分支）
+            int rootBg;
+            if (bgSkinMode == 2) {
+                // 烟雾：root 取雾的深处色（主色派生），雾透明整屏叠加其上
+                rootBg = coverColorsTop != 0 ? FogBackdropView.deepOf(com.jingxin.jingxinmusic.util.ThemeColors.getDominantColor(), night)
+                        : (night ? AuroraGradientView.BG_NIGHT : AuroraGradientView.BG_DAY);
+            } else {
+                rootBg = night ? AuroraGradientView.BG_NIGHT : AuroraGradientView.BG_DAY;
             }
-            // 遮罩（镜像旧分支差异）：横屏 GONE（光晕作氛围）；竖屏 VISIBLE auroraMode
+            portraitRoot.setBackgroundColor(rootBg);
+            landscapeRoot.setBackgroundColor(rootBg);
+            boolean hasColors = coverColorsTop != 0 || coverColorsBottom != 0;
+            if (bgSkinMode == 2) {
+                for (AuroraGradientView a : new AuroraGradientView[]{aurora, auroraL}) {
+                    a.setVisibility(View.GONE);
+                }
+                for (FogBackdropView f : new FogBackdropView[]{fog, fogL}) {
+                    f.setVisibility(View.VISIBLE);
+                    f.setPlaying(playing);
+                    f.setHostResumed(bgHostResumed);
+                    f.setNight(night);
+                    f.setDominant(com.jingxin.jingxinmusic.util.ThemeColors.getDominantColor());
+                }
+            } else {
+                // 光晕 View：透明底整屏叠加（横屏在封面之上；竖屏在遮罩之上）
+                for (AuroraGradientView a : new AuroraGradientView[]{aurora, auroraL}) {
+                    a.setNightMode(night);
+                    a.setTransparentBackground(true);
+                    a.setVisibility(View.VISIBLE);
+                    if (hasColors) a.setColors(coverColorsTop, coverColorsBottom);
+                }
+            }
+            // 遮罩（镜像旧分支差异）：横屏 GONE（动态背景作氛围）；竖屏 VISIBLE auroraMode
             // （画光晕底色的 0~43% 渐变 + 43% 以下实底——这是竖屏封面上下渐隐的来源）
             maskL.setVisibility(View.GONE);
             mask.setAuroraMode(true);
@@ -526,6 +575,8 @@ public class ImmersivePageV2 extends StagePage {
             // 唯一一次映射（夜间主色/白天偏蓝）；此前外面先映射一遍导致双重映射
             aurora.setVisibility(View.GONE);
             auroraL.setVisibility(View.GONE);
+            fog.setVisibility(View.GONE);
+            fogL.setVisibility(View.GONE);
             mask.setAuroraMode(false);
             mask.setNightMode(night);
             mask.setLandscapeMode(false);
@@ -541,14 +592,14 @@ public class ImmersivePageV2 extends StagePage {
         int gradColor = effectiveMaskColor();
         if (gradientL != null) {
             gradientL.setOverlayColor(gradColor);
-            gradientL.setSolidLeft(!auroraSkin);
+            gradientL.setSolidLeft(!dynamicSkin);
             // 白天光晕：静态渐变带整体退役（GONE）——静态色追不上逐帧光晕动画是白线病根；
-            // 封面左缘 4% alpha 淡出透出「页面底色+动态光晕」接管过渡（见下方 edgeFade）。
+            // 封面左缘 4% alpha 淡出透出「页面底色+动态背景」接管过渡（见下方 edgeFade）。
             // 夜间光晕/非光晕保持原带原路径零改动。
-            gradientL.setVisibility(auroraSkin && !night ? View.GONE : View.VISIBLE);
+            gradientL.setVisibility(dynamicSkin && !night ? View.GONE : View.VISIBLE);
         }
-        // 封面左缘淡出：仅白天光晕横屏开（4%），其余模式恒关（竖屏封面 coverTop 不参与）
-        float edgeFade = (auroraSkin && !night) ? 0.04f : 0f;
+        // 封面左缘淡出：仅白天动态皮肤横屏开（4%），其余模式恒关（竖屏封面 coverTop 不参与）
+        float edgeFade = (dynamicSkin && !night) ? 0.04f : 0f;
         if (coverL != null) coverL.setLeftFade(h.isLandscapeMode ? edgeFade : 0f);
         // 夜间暗层（两皮肤通用：夜间补压一层黑；白天隐藏）
         dark.setVisibility(night ? View.VISIBLE : View.GONE);
@@ -560,6 +611,10 @@ public class ImmersivePageV2 extends StagePage {
     private void applyPlayingState(boolean isPlaying) {
         spectrum.setPlaying(isPlaying);
         spectrumL.setPlaying(isPlaying);
+        if (dynamicSkin && bgSkinMode == 2) {
+            fog.setPlaying(isPlaying);
+            fogL.setPlaying(isPlaying);
+        }
     }
 
     private void applySpectrumTint() {
@@ -792,7 +847,7 @@ public class ImmersivePageV2 extends StagePage {
         spectrumL.setLayoutParams(sp);
         applySpectrumVisibility();
         // 白天光晕：进横屏重申封面左缘淡出（皮肤态不变时 applyBackgroundState 不重跑）
-        if (coverL != null) coverL.setLeftFade(auroraSkin && !night ? 0.04f : 0f);
+        if (coverL != null) coverL.setLeftFade(dynamicSkin && !night ? 0.04f : 0f);
     }
 
     // ===== 歌词模式收敛（沉浸：双行↔多行，不进全屏） =====
@@ -863,7 +918,10 @@ public class ImmersivePageV2 extends StagePage {
 
     @Override
     public void setHostResumed(boolean resumed) {
+        bgHostResumed = resumed;
         if (aurora != null) aurora.setHostResumed(resumed);
         if (auroraL != null) auroraL.setHostResumed(resumed);
+        if (fog != null) fog.setHostResumed(resumed);
+        if (fogL != null) fogL.setHostResumed(resumed);
     }
 }

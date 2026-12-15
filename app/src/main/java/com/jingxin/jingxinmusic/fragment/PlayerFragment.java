@@ -287,7 +287,7 @@ public class PlayerFragment extends BaseFloatFragment {
                                 com.jingxin.jingxinmusic.view.LyricView.ThemeMode.DAY);
                     }
                         // 双色光晕模式：亮度图后重新映射歌词高亮色（固定用深色）
-                        if (isAuroraActive() && lyricView != null && lastAuroraCoverColor != 0) {
+                        if (isDynamicSkinActive() && lyricView != null && lastAuroraCoverColor != 0) {
                             int lyricColor = CoverColorExtractor.getLyricHighlightColor(lastAuroraCoverColor, false);
                             lyricView.setHighlightColor(lyricColor);
                         }
@@ -791,7 +791,7 @@ public class PlayerFragment extends BaseFloatFragment {
             stateHub.setBgSkinMode(bgSkinMode); // Hub 同步（V2 自持页订阅皮肤通道）
             updateThemeUI();
             // 不在「双色光晕+非沉浸」组合时，恢复自定义歌词高亮色
-            if (!(isAuroraActive()) && lyricView != null) {
+            if (!(isDynamicSkinActive()) && lyricView != null) {
                 lyricView.restoreHighlightColor();
             }
             loadCover();
@@ -805,7 +805,7 @@ public class PlayerFragment extends BaseFloatFragment {
                     ? com.jingxin.jingxinmusic.view.LyricView.ThemeMode.NIGHT
                     : com.jingxin.jingxinmusic.view.LyricView.ThemeMode.DAY);
             // 双色光晕模式：日夜切换后重新映射歌词高亮色（固定用深色）
-            if (isAuroraActive() && lyricView != null && lastAuroraCoverColor != 0) {
+            if (isDynamicSkinActive() && lyricView != null && lastAuroraCoverColor != 0) {
                 int lyricColor = CoverColorExtractor.getLyricHighlightColor(lastAuroraCoverColor, false);
                 lyricView.setHighlightColor(lyricColor);
             }
@@ -1677,7 +1677,7 @@ public class PlayerFragment extends BaseFloatFragment {
                             // 频谱颜色跟随封面双色（双色光晕模式下，竖条/圆点/波浪线/圆环生效）
                             // 二次校验模式：异步取色期间用户可能已退出光晕，clearTint后不可再注入
                             // 再次检查当前仍为光晕+非沉浸模式，防止异步期间用户切换了模式
-                            if (lyricView != null && isAuroraActive()) {
+                            if (lyricView != null && isDynamicSkinActive()) {
                                 lyricView.setHighlightColor(lyricColor);
                             }
                         });
@@ -1999,7 +1999,7 @@ public class PlayerFragment extends BaseFloatFragment {
         }
         updateThemeUI(); // 切换封面风格后更新背景（光晕/遮罩等）
         // 切换封面风格后，若不在「双色光晕+非沉浸」组合则恢复自定义歌词高亮色
-        if (!(isAuroraActive()) && lyricView != null) {
+        if (!(isDynamicSkinActive()) && lyricView != null) {
             lyricView.restoreHighlightColor();
         }
         sceneLayout(getLayoutWidth(), getAvailableScreenHeight());
@@ -2409,10 +2409,10 @@ public class PlayerFragment extends BaseFloatFragment {
     }
 
     /**
-     * 双色光晕是否生效（所有封面模式均生效，包括沉浸模式）
+     * 动态皮肤（双色光晕/烟雾）是否生效（所有封面模式均生效，包括沉浸模式）
      */
-    private boolean isAuroraActive() {
-        return bgSkinMode == 1;
+    private boolean isDynamicSkinActive() {
+        return bgSkinMode == 1 || bgSkinMode == 2;
     }
 
     private void updateThemeUI() {
