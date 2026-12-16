@@ -94,6 +94,9 @@ public class ImmersivePageV2 extends StagePage {
     private PlayerStateHub.LyricObserver lyricObserver;
 
     private boolean night, dynamicSkin, playing, controlsHidden;
+    // 底部频谱原始 bottomMargin（px；精简模式临时改 5dp，恢复时还原）
+    private int spectrumBottomMargin = -1, spectrumBottomMarginL = -1;
+    private static final float SPECTRUM_HIDDEN_MARGIN_DP = 5f;
     private boolean bgHostResumed = true;
     private int bgSkinMode = 0;
     /** 页面是否已激活（横竖切换重入不重复收起侧栏） */
@@ -197,6 +200,7 @@ public class ImmersivePageV2 extends StagePage {
         title = portraitRoot.findViewById(R.id.iv2_title);
         lyric = portraitRoot.findViewById(R.id.iv2_lyric);
         spectrum = portraitRoot.findViewById(R.id.iv2_spectrum);
+        spectrumBottomMargin = bottomMarginOf(spectrum);
         progress = portraitRoot.findViewById(R.id.iv2_progress);
         control = portraitRoot.findViewById(R.id.iv2_control);
         topBarView = portraitRoot.findViewById(R.id.iv2_top_bar);
@@ -216,6 +220,7 @@ public class ImmersivePageV2 extends StagePage {
         titleL = landscapeRoot.findViewById(R.id.iv2_title_land);
         lyricL = landscapeRoot.findViewById(R.id.iv2_lyric_land);
         spectrumL = landscapeRoot.findViewById(R.id.iv2_spectrum_land);
+        spectrumBottomMarginL = bottomMarginOf(spectrumL);
         progressL = landscapeRoot.findViewById(R.id.iv2_progress_land);
         controlL = landscapeRoot.findViewById(R.id.iv2_control_land);
         topBarViewL = landscapeRoot.findViewById(R.id.iv2_top_bar_land);
@@ -767,6 +772,10 @@ public class ImmersivePageV2 extends StagePage {
         topBarView.setVisibility(vis); topBarViewL.setVisibility(vis);
         hideTouch.setVisibility(hidden ? View.VISIBLE : View.GONE);
         hideTouchL.setVisibility(hidden ? View.VISIBLE : View.GONE);
+        // 底部频谱：隐藏控制区后贴底（5dp），恢复时还原各自 XML 边距
+        int spMargin = hidden ? Math.round(SPECTRUM_HIDDEN_MARGIN_DP * h.density) : -1;
+        setBottomMargin(spectrum, hidden ? spMargin : spectrumBottomMargin);
+        setBottomMargin(spectrumL, hidden ? spMargin : spectrumBottomMarginL);
         if (hidden) {
             // 隐藏后歌词区自动撑满（weight 因 GONE 自动让位）
             applyLyricModeConverge(h.isLandscapeMode);
@@ -787,6 +796,24 @@ public class ImmersivePageV2 extends StagePage {
 
     public void setControlsHiddenFromHost(boolean hidden) {
         applyControlsHidden(hidden);
+    }
+
+    /** 取 View 的 bottomMargin（非 LinearLayout 流内节点返回 -1） */
+    private static int bottomMarginOf(View v) {
+        if (v == null) return -1;
+        ViewGroup.LayoutParams lp = v.getLayoutParams();
+        return lp instanceof LinearLayout.LayoutParams ? ((LinearLayout.LayoutParams) lp).bottomMargin : -1;
+    }
+
+    /** 改底部频谱 bottomMargin（margin < 0 或节点不在 LinearLayout 流内时跳过） */
+    private static void setBottomMargin(View v, int margin) {
+        if (v == null || margin < 0) return;
+        ViewGroup.LayoutParams lp = v.getLayoutParams();
+        if (!(lp instanceof LinearLayout.LayoutParams)) return;
+        LinearLayout.LayoutParams p = (LinearLayout.LayoutParams) lp;
+        if (p.bottomMargin == margin) return;
+        p.bottomMargin = margin;
+        v.setLayoutParams(p);
     }
 
     // ===== 侧栏弹窗联动（与 StandardPageBase 同构，字段私有故独立实现；不随弹窗关闭恢复） =====

@@ -172,6 +172,11 @@ public class StandardPageBase extends StagePage {
     // 频谱圆环圆心（layout 时算出，传给 ring 实例）
     private int ringCx, ringCy, ringSize;
 
+    // 底部频谱原始 bottomMargin（px，XML 设计值；精简模式临时改 5dp，恢复时还原）
+    private int spectrumBottomMargin = -1, spectrumBottomMarginL = -1;
+    /** 精简模式：控制栏隐藏后底部频谱贴底边距（5dp） */
+    private static final float SPECTRUM_HIDDEN_MARGIN_DP = 5f;
+
     // 封面倒影几何（经典页）：竖屏 0.22、横屏 0.20（横屏封面更小，倒影略收）
     private static final float REFLECTION_RATIO = 0.22f;
     private static final float REFLECTION_RATIO_LAND = 0.20f;
@@ -255,6 +260,7 @@ public class StandardPageBase extends StagePage {
         title = portraitRoot.findViewById(R.id.v2_title);
         lyric = portraitRoot.findViewById(R.id.v2_lyric);
         spectrum = portraitRoot.findViewById(R.id.v2_spectrum);
+        spectrumBottomMargin = bottomMarginOf(spectrum);
         progress = portraitRoot.findViewById(R.id.v2_progress);
         control = portraitRoot.findViewById(R.id.v2_control);
         topBar = portraitRoot.findViewById(R.id.v2_top_bar);
@@ -278,6 +284,7 @@ public class StandardPageBase extends StagePage {
         titleL = landscapeRoot.findViewById(R.id.v2_title_land);
         lyricL = landscapeRoot.findViewById(R.id.v2_lyric_land);
         spectrumL = landscapeRoot.findViewById(R.id.v2_spectrum_land);
+        spectrumBottomMarginL = bottomMarginOf(spectrumL);
         progressL = landscapeRoot.findViewById(R.id.v2_progress_land);
         controlL = landscapeRoot.findViewById(R.id.v2_control_land);
         topBarL = landscapeRoot.findViewById(R.id.v2_top_bar_land);
@@ -489,12 +496,34 @@ public class StandardPageBase extends StagePage {
         night = hb.isNightMode(); // 兜底：防止后续新增字段遗漏同步
     }
 
+    /** 取 View 的 bottomMargin（非 LinearLayout 流内节点返回 -1） */
+    private static int bottomMarginOf(View v) {
+        if (v == null) return -1;
+        ViewGroup.LayoutParams lp = v.getLayoutParams();
+        return lp instanceof LinearLayout.LayoutParams ? ((LinearLayout.LayoutParams) lp).bottomMargin : -1;
+    }
+
+    /** 改底部频谱 bottomMargin（margin < 0 或节点不在 LinearLayout 流内时跳过） */
+    private static void setBottomMargin(View v, int margin) {
+        if (v == null || margin < 0) return;
+        ViewGroup.LayoutParams lp = v.getLayoutParams();
+        if (!(lp instanceof LinearLayout.LayoutParams)) return;
+        LinearLayout.LayoutParams p = (LinearLayout.LayoutParams) lp;
+        if (p.bottomMargin == margin) return;
+        p.bottomMargin = margin;
+        v.setLayoutParams(p);
+    }
+
     /** 精简模式（自动隐藏）应用：镜像旧 hideControls/showControls 的可见性效果（V2 实例） */
     public void applyControlsHidden(boolean hidden) {
         controlsHidden = hidden;
         int vis = hidden ? View.GONE : View.VISIBLE;
         for (ProgressPanel p : new ProgressPanel[]{progress, progressL}) p.setVisibility(vis);
         for (ControlBar c : new ControlBar[]{control, controlL}) c.setVisibility(vis);
+        // 底部频谱：隐藏控制区后贴底（5dp），恢复时还原各自 XML 边距
+        int spMargin = hidden ? Math.round(SPECTRUM_HIDDEN_MARGIN_DP * h.density) : -1;
+        setBottomMargin(spectrum, hidden ? spMargin : spectrumBottomMargin);
+        setBottomMargin(spectrumL, hidden ? spMargin : spectrumBottomMarginL);
         for (View l : new View[]{hideTouchLayer, hideTouchLayerL}) {
             l.setVisibility(hidden ? View.VISIBLE : View.GONE);
         }

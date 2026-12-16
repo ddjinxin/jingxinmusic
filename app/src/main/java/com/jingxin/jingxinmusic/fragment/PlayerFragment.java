@@ -111,11 +111,29 @@ public class PlayerFragment extends BaseFloatFragment {
     private final com.jingxin.jingxinmusic.player.PlayerStateHub stateHub =
             com.jingxin.jingxinmusic.player.PlayerStateHub.get();
 
+    /** 烟雾/极光/星空/月夜背景下的五风格页（经典/沉浸/唱机/轮播/画廊）固定夜间渲染 */
+    private boolean forcedNightBySkin() {
+        if (bgSkinMode != SettingsFragment.BG_SKIN_FOG
+                && bgSkinMode != SettingsFragment.BG_SKIN_POLAR
+                && bgSkinMode != SettingsFragment.BG_SKIN_STAR
+                && bgSkinMode != SettingsFragment.BG_SKIN_MOON) return false;
+        int style = effectiveCoverStyle();
+        return style == COVER_STYLE_CLASSIC_V2 || style == COVER_STYLE_IMMERSIVE_V2
+                || style == COVER_STYLE_RECORD_V2 || style == COVER_STYLE_CAROUSEL_V2
+                || style == COVER_STYLE_GALLERY_V2;
+    }
+
+    /** 播放页实际渲染夜态：固定夜间皮肤时无视系统日夜，恒为夜间 */
+    private boolean visualNight() { return forcedNightBySkin() || isNightMode; }
+
     /** 日夜变更统一入口：写中枢 + 同步本地字段（所有 Set isNightMode 的地方必须改走此项） */
     private void setNightModeSynced(boolean night) {
-        if (isNightMode == night) return;
+        if (isNightMode == night) {
+            stateHub.setNightMode(visualNight()); // 固定夜间态下中枢仍需同步（幂等写）
+            return;
+        }
         isNightMode = night;
-        stateHub.setNightMode(night);
+        stateHub.setNightMode(visualNight());
     }
     private boolean isFavorite = false;  // 当前歌曲是否已收藏
     private boolean biliDownloadEnabled = true; // B站离线保存进行中置 false（下载键禁用）
@@ -282,7 +300,7 @@ public class PlayerFragment extends BaseFloatFragment {
                     // 高德触发的，直接同步
                     setNightModeSynced(amapNight);
                     if (lyricView != null) {
-                        lyricView.setThemeMode(isNightMode ?
+                        lyricView.setThemeMode(visualNight() ?
                                 com.jingxin.jingxinmusic.view.LyricView.ThemeMode.NIGHT :
                                 com.jingxin.jingxinmusic.view.LyricView.ThemeMode.DAY);
                     }
@@ -701,10 +719,10 @@ public class PlayerFragment extends BaseFloatFragment {
         // 读取主题状态并同步所有 UI
         Context ctx = requireContext();
         isNightMode = ctx.getSharedPreferences("theme", Context.MODE_PRIVATE).getBoolean("isNight", true);
-        stateHub.setNightMode(isNightMode); // 初始值入中枢
         coverStyle = normalizeCoverStyle(ctx.getSharedPreferences("theme", Context.MODE_PRIVATE).getInt("cover_style", COVER_STYLE_CLASSIC));
         bgSkinMode = SettingsFragment.getBgSkin(ctx);
         stateHub.setBgSkinMode(bgSkinMode); // 必须在读取 bgSkinMode 之后写中枢（此前写在读取前，恒写 0=默认皮肤）
+        stateHub.setNightMode(visualNight()); // 固定夜间皮肤：中枢夜态按 visualNight 收敛（须在读到 bgSkinMode/coverStyle 后）
         sceneHelper.bgSkinMode = bgSkinMode; // 同步到 helper，确保 enter() 能正确判断
         sceneHelper.coverStyle = coverStyle;
         // 在初始化场景前先检测横竖屏（OnGlobalLayoutListener是异步的，会太晚）
@@ -789,6 +807,7 @@ public class PlayerFragment extends BaseFloatFragment {
             sceneHelper.bgSkinMode = bgSkinMode;
             sceneHelper.coverStyle = coverStyle;
             stateHub.setBgSkinMode(bgSkinMode); // Hub 同步（V2 自持页订阅皮肤通道）
+            stateHub.setNightMode(visualNight()); // 皮肤/风格切换会改变固定夜间档，收敛中枢夜态
             updateThemeUI();
             // 不在「双色光晕+非沉浸」组合时，恢复自定义歌词高亮色
             if (!(isDynamicSkinActive()) && lyricView != null) {
@@ -801,7 +820,7 @@ public class PlayerFragment extends BaseFloatFragment {
         if (savedNight != isNightMode) {
             setNightModeSynced(savedNight);
             updateThemeUI();
-            lyricView.setThemeMode(isNightMode
+            lyricView.setThemeMode(visualNight()
                     ? com.jingxin.jingxinmusic.view.LyricView.ThemeMode.NIGHT
                     : com.jingxin.jingxinmusic.view.LyricView.ThemeMode.DAY);
             // 双色光晕模式：日夜切换后重新映射歌词高亮色（固定用深色）
@@ -1471,7 +1490,7 @@ public class PlayerFragment extends BaseFloatFragment {
      * 同步 sceneHelper 状态（在调用 scene 方法前调用）
      */
     private void syncSceneState() {
-        sceneHelper.isNightMode = isNightMode;
+        sceneHelper.isNightMode = visualNight();
         sceneHelper.isPlaying = bound && playerBinder != null && playerBinder.isPlaying();
         sceneHelper.isLandscapeMode = isLandscapeMode;
         sceneHelper.playerBinder = playerBinder;
@@ -2416,8 +2435,8 @@ public class PlayerFragment extends BaseFloatFragment {
     }
 
     private void updateThemeUI() {
-        // 同步日夜模式到 sceneHelper
-        if (sceneHelper != null) sceneHelper.isNightMode = isNightMode;
+        // 同步日夜模式到 sceneHelper（固定夜间皮肤时恒为夜间）
+        if (sceneHelper != null) sceneHelper.isNightMode = visualNight();
         // 歌单弹窗显示中：跟随日夜自动切换原地换肤
         if (activePanel != null && activePanel.isShowing()) {
             activePanel.refreshTheme(isNightMode);
