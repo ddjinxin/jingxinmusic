@@ -5,7 +5,7 @@ import android.content.Context;
 import android.util.Log;
 
 /**
- * 设备档位：动态背景（烟雾/极光/星空）按总内存分两档。
+ * 设备档位：动态背景（烟雾/极光/星空/月夜）按总内存分两档。
  *
  * 低端档（总内存 ≤ 3.5G，如 2.7G 车机）：帧率 20fps、小画布分频加大、fbm 减一层；
  * 其余：30fps 与原有画质。只降背景的成本，前景（歌词/频谱/封面）不变。
@@ -60,6 +60,12 @@ public final class PerfProfile {
     /** 星空小画布分频：底色层结构与烟雾同源（同 4 次 fbm/像素），同档取值 */
     public static int starDiv() {
         return lowEnd() ? 10 : 8;
+    }
+
+    /** 月夜小画布分频：水面是场景主体，比烟雾/星空细一档（约 10 noise/px，低于两者的 20）；
+     *  波纹门控按窗口等效像素高（画布高×div），小画布自动抹掉最细一级波 */
+    public static int moonDiv() {
+        return lowEnd() ? 8 : 6;
     }
 
     /** fbm 层数：低端 4 层（最高一层振幅只剩 0.03，小画布放大后本就不可辨） */

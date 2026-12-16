@@ -19,6 +19,7 @@ import com.jingxin.jingxinmusic.view.BackdropViewBase;
 import com.jingxin.jingxinmusic.view.FogBackdropView;
 import com.jingxin.jingxinmusic.view.PolarBackdropView;
 import com.jingxin.jingxinmusic.view.StarBackdropView;
+import com.jingxin.jingxinmusic.view.MoonBackdropView;
 import com.jingxin.jingxinmusic.view.ControlBar;
 import com.jingxin.jingxinmusic.view.ImmersiveOverlayView;
 import com.jingxin.jingxinmusic.view.LandscapeGradientOverlay;
@@ -57,6 +58,7 @@ public class ImmersivePageV2 extends StagePage {
     private FogBackdropView fog;
     private PolarBackdropView polar;
     private StarBackdropView star;
+    private MoonBackdropView moon;
     private SongTitleBar title;
     private LyricView lyric;
     private SpectrumView spectrum;
@@ -69,6 +71,7 @@ public class ImmersivePageV2 extends StagePage {
     private FogBackdropView fogL;
     private PolarBackdropView polarL;
     private StarBackdropView starL;
+    private MoonBackdropView moonL;
     private ImmersiveOverlayView maskL;     // 横屏遮罩：左侧65%主色实底承担背景
     private LandscapeGradientOverlay gradientL;
     private View darkL, hideTouchL, infoFlowL;
@@ -160,15 +163,17 @@ public class ImmersivePageV2 extends StagePage {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         bindPortrait(inflater.getContext());
         bindLandscape(inflater.getContext());
-        // 烟雾/极光/星空背景：代码动态挂到双 root 底层（index 0 最底，不动 XML）
+        // 烟雾/极光/星空/月夜背景：代码动态挂到双 root 底层（index 0 最底，不动 XML）
         fog = new FogBackdropView(portraitRoot.getContext(), h.spectrumView);
         fogL = new FogBackdropView(landscapeRoot.getContext(), h.spectrumView);
         polar = new PolarBackdropView(portraitRoot.getContext(), h.spectrumView);
         polarL = new PolarBackdropView(landscapeRoot.getContext(), h.spectrumView);
         star = new StarBackdropView(portraitRoot.getContext(), h.spectrumView);
         starL = new StarBackdropView(landscapeRoot.getContext(), h.spectrumView);
+        moon = new MoonBackdropView(portraitRoot.getContext(), h.spectrumView);
+        moonL = new MoonBackdropView(landscapeRoot.getContext(), h.spectrumView);
         for (BackdropViewBase v : backdrops()) {
-            boolean portrait = v == fog || v == polar || v == star;
+            boolean portrait = v == fog || v == polar || v == star || v == moon;
             ((ViewGroup) (portrait ? portraitRoot : landscapeRoot)).addView(v, 0,
                     new FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -502,9 +507,9 @@ public class ImmersivePageV2 extends StagePage {
 
     // ===== 遮罩/渐变体系（非光晕=主色；光晕=光晕底色）=====
 
-    /** 动态背景六实例：竖/横 × 烟雾/极光/星空 */
+    /** 动态背景八实例：竖/横 × 烟雾/极光/星空/月夜 */
     private BackdropViewBase[] backdrops() {
-        return new BackdropViewBase[]{fog, fogL, polar, polarL, star, starL};
+        return new BackdropViewBase[]{fog, fogL, polar, polarL, star, starL, moon, moonL};
     }
 
     /** 藏起全部动态背景 */
@@ -512,14 +517,15 @@ public class ImmersivePageV2 extends StagePage {
         for (BackdropViewBase v : backdrops()) v.setVisibility(View.GONE);
     }
 
-    /** 皮肤模式对应的渲染器类型（烟雾=2 / 极光=3 / 星空=4），供 showBackdrop 分发 */
+    /** 皮肤模式对应的渲染器类型（烟雾=2 / 极光=3 / 星空=4 / 月夜=5），供 showBackdrop 分发 */
     private static int backdropModeOf(BackdropViewBase v) {
         if (v instanceof PolarBackdropView) return 3;
         if (v instanceof StarBackdropView) return 4;
+        if (v instanceof MoonBackdropView) return 5;
         return 2;
     }
 
-    /** 高亮皮肤（烟雾=2 / 极光=3 / 星空=4）的渲染器上屏并同步状态，其余藏起 */
+    /** 高亮皮肤（烟雾=2 / 极光=3 / 星空=4 / 月夜=5）的渲染器上屏并同步状态，其余藏起 */
     private void showBackdrop() {
         for (BackdropViewBase v : backdrops()) {
             v.setVisibility(backdropModeOf(v) == bgSkinMode ? View.VISIBLE : View.GONE);
@@ -530,12 +536,13 @@ public class ImmersivePageV2 extends StagePage {
         }
     }
 
-    /** 当前动态背景的深处色（页面底色/渐变带/侧栏同源）：极光走 Polar，星空走 Star，烟雾走 Fog */
+    /** 当前动态背景的深处色（页面底色/渐变带/侧栏同源）：极光走 Polar，星空走 Star，月夜走 Moon，烟雾走 Fog */
     private int backdropDeep(int fallback) {
         int dominant = com.jingxin.jingxinmusic.util.ThemeColors.getDominantColor();
         if (coverColorsTop == 0) return fallback;
         if (bgSkinMode == 3) return PolarBackdropView.deepOf(dominant, night);
         if (bgSkinMode == 4) return StarBackdropView.deepOf(dominant, night);
+        if (bgSkinMode == 5) return MoonBackdropView.deepOf(dominant, night);
         return FogBackdropView.deepOf(dominant, night);
     }
 
