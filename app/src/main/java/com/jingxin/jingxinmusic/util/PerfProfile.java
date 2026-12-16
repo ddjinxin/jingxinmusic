@@ -5,7 +5,7 @@ import android.content.Context;
 import android.util.Log;
 
 /**
- * 设备档位：动态背景（烟雾/极光）按总内存分两档。
+ * 设备档位：动态背景（烟雾/极光/星空）按总内存分两档。
  *
  * 低端档（总内存 ≤ 3.5G，如 2.7G 车机）：帧率 20fps、小画布分频加大、fbm 减一层；
  * 其余：30fps 与原有画质。只降背景的成本，前景（歌词/频谱/封面）不变。
@@ -55,6 +55,11 @@ public final class PerfProfile {
     /** 极光小画布分频 */
     public static int polarDiv() {
         return lowEnd() ? 8 : 6;
+    }
+
+    /** 星空小画布分频：底色层结构与烟雾同源（同 4 次 fbm/像素），同档取值 */
+    public static int starDiv() {
+        return lowEnd() ? 10 : 8;
     }
 
     /** fbm 层数：低端 4 层（最高一层振幅只剩 0.03，小画布放大后本就不可辨） */

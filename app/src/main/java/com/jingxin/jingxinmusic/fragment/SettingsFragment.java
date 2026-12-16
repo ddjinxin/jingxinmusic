@@ -64,6 +64,7 @@ public class SettingsFragment extends BaseFloatFragment {
     public static final int BG_SKIN_AURORA = 1;
     public static final int BG_SKIN_FOG = 2;
     public static final int BG_SKIN_POLAR = 3;
+    public static final int BG_SKIN_STAR = 4;
 
     // 歌词高亮颜色 preferences 存在 "theme" SharedPreferences 中
     public static final String KEY_DAY_LYRIC_COLOR = "day_lyric_color";
@@ -108,7 +109,7 @@ public class SettingsFragment extends BaseFloatFragment {
     private TextView btnTitleSizeLandMinus, btnTitleSizeLandPlus, btnTitleSizePortraitMinus, btnTitleSizePortraitPlus;
     private android.widget.Spinner spinnerAutoHideControls;
     private TextView tvAutoHideControlsTitle, tvAutoHideControlsDesc;
-    private TextView[] bgSkinTabs = new TextView[4];
+    private TextView[] bgSkinTabs = new TextView[5];
     private int currentBgSkinIndex = 0;
 
     // 歌词动效壁纸
@@ -347,6 +348,7 @@ public class SettingsFragment extends BaseFloatFragment {
         bgSkinTabs[1] = view.findViewById(R.id.bg_skin_tab_1);
         bgSkinTabs[2] = view.findViewById(R.id.bg_skin_tab_2);
         bgSkinTabs[3] = view.findViewById(R.id.bg_skin_tab_3);
+        bgSkinTabs[4] = view.findViewById(R.id.bg_skin_tab_4);
         // 歌词动效壁纸控件
         wallpaperModeTabs[0] = view.findViewById(R.id.effect_wallpaper_tab_default);
         wallpaperModeTabs[1] = view.findViewById(R.id.effect_wallpaper_tab_wallpaper);
@@ -712,7 +714,7 @@ public class SettingsFragment extends BaseFloatFragment {
         currentBgSkinIndex = getBgSkin(requireContext());
         updateBgSkinTabColors();
 
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             final int index = i;
             bgSkinTabs[i].setOnClickListener(v -> {
                 if (index == currentBgSkinIndex) return;
@@ -720,7 +722,7 @@ public class SettingsFragment extends BaseFloatFragment {
                 prefs.edit().putInt(KEY_BG_SKIN, index).apply();
                 currentBgSkinIndex = index;
                 updateBgSkinTabColors();
-                String[] names = {"默认模式", "双色光晕", "烟雾", "极光"};
+                String[] names = {"默认模式", "双色光晕", "烟雾", "极光", "星空"};
                 Toast.makeText(requireContext(), names[index], Toast.LENGTH_SHORT).show();
             });
         }
@@ -731,7 +733,7 @@ public class SettingsFragment extends BaseFloatFragment {
         int activeColor = isNightMode ? ThemeColors.nightTabActive() : ThemeColors.dayTabActive();
         int inactiveColor = isNightMode ? ThemeColors.nightTabInactive() : ThemeColors.dayTabInactive();
 
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             boolean selected = (i == currentBgSkinIndex);
             bgSkinTabs[i].setTextColor(selected ? activeColor : inactiveColor);
             bgSkinTabs[i].setTypeface(null, selected ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);

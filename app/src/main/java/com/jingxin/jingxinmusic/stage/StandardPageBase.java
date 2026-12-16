@@ -24,6 +24,7 @@ import com.jingxin.jingxinmusic.view.AuroraGradientView;
 import com.jingxin.jingxinmusic.view.BackdropViewBase;
 import com.jingxin.jingxinmusic.view.FogBackdropView;
 import com.jingxin.jingxinmusic.view.PolarBackdropView;
+import com.jingxin.jingxinmusic.view.StarBackdropView;
 import com.jingxin.jingxinmusic.view.CircleCoverReflectionView;
 import com.jingxin.jingxinmusic.view.ControlBar;
 import com.jingxin.jingxinmusic.view.LyricView;
@@ -132,6 +133,7 @@ public class StandardPageBase extends StagePage {
     private AuroraGradientView auroraL; private ImageView blurBgL;
     private FogBackdropView fog, fogL;
     private PolarBackdropView polar, polarL;
+    private StarBackdropView star, starL;
     private View darkMaskL, hideTouchLayerL;
     protected FrameLayout coverCol;
     protected RotatingCoverView coverL;
@@ -195,13 +197,15 @@ public class StandardPageBase extends StagePage {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         bindPortrait(inflater.getContext());
         bindLandscape(inflater.getContext());
-        // 烟雾/极光背景：代码动态挂到双 root 底层（index 0 最底，不动 XML）
+        // 烟雾/极光/星空背景：代码动态挂到双 root 底层（index 0 最底，不动 XML）
         fog = new FogBackdropView(portraitRoot.getContext(), h.spectrumView);
         fogL = new FogBackdropView(landscapeRoot.getContext(), h.spectrumView);
         polar = new PolarBackdropView(portraitRoot.getContext(), h.spectrumView);
         polarL = new PolarBackdropView(landscapeRoot.getContext(), h.spectrumView);
+        star = new StarBackdropView(portraitRoot.getContext(), h.spectrumView);
+        starL = new StarBackdropView(landscapeRoot.getContext(), h.spectrumView);
         for (BackdropViewBase v : backdrops()) {
-            boolean portrait = v == fog || v == polar;
+            boolean portrait = v == fog || v == polar || v == star;
             ((ViewGroup) (portrait ? portraitRoot : landscapeRoot)).addView(v, 0,
                     new FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -667,9 +671,9 @@ public class StandardPageBase extends StagePage {
         }
     }
 
-    /** 动态背景四实例：竖/横 × 烟雾/极光 */
+    /** 动态背景六实例：竖/横 × 烟雾/极光/星空 */
     private BackdropViewBase[] backdrops() {
-        return new BackdropViewBase[]{fog, fogL, polar, polarL};
+        return new BackdropViewBase[]{fog, fogL, polar, polarL, star, starL};
     }
 
     /** 藏起全部动态背景 */
@@ -677,11 +681,17 @@ public class StandardPageBase extends StagePage {
         for (BackdropViewBase v : backdrops()) v.setVisibility(View.GONE);
     }
 
-    /** 高亮皮肤（烟雾=2 / 极光=3）的渲染器上屏并同步状态，另一组藏起 */
+    /** 皮肤模式对应的渲染器类型（烟雾=2 / 极光=3 / 星空=4），供 showBackdrop 分发 */
+    private static int backdropModeOf(BackdropViewBase v) {
+        if (v instanceof PolarBackdropView) return 3;
+        if (v instanceof StarBackdropView) return 4;
+        return 2;
+    }
+
+    /** 高亮皮肤（烟雾=2 / 极光=3 / 星空=4）的渲染器上屏并同步状态，其余藏起 */
     private void showBackdrop() {
         for (BackdropViewBase v : backdrops()) {
-            boolean isPolar = v instanceof PolarBackdropView;
-            v.setVisibility(isPolar == (bgSkinMode == 3) ? View.VISIBLE : View.GONE);
+            v.setVisibility(backdropModeOf(v) == bgSkinMode ? View.VISIBLE : View.GONE);
             v.setPlaying(playing);
             v.setHostResumed(bgHostResumed);
             v.setNight(night);
