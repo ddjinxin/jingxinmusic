@@ -93,13 +93,11 @@ public class SettingsFragment extends BaseFloatFragment {
     private View divLyricSizeGroups, divTitleSizeGroups;
     private ImageView btnBack;
     private ImageView btnHelp;
-    private TextView[] styleTabs = new TextView[4];
-    private int currentStyleIndex = 0;
     private SwitchCompat switchNight, switchFloat, switchSpectrum, switchLocalCover, switchLocalLyric, switchAutoResume, switchAutoResumeLyricEffect, switchUpdatePush, switchAutoTheme, switchVolumeNormalize, switchBootAutoStart, switchLyricFollowCover, switchRadioProbe, switchLyricShare;
     /** 缓存清理勾选框（纳入清理的范围，默认全勾） */
     private android.widget.CheckBox cbClearMusic, cbClearCover, cbClearLyric;
-    private TextView tvNightTitle, tvStyleTitle, tvBgSkinTitle, tvFloatTitle, tvSpectrumTitle, tvLyricTitle, tvLocalCoverTitle, tvLocalLyricTitle, tvAutoResumeTitle, tvAutoResumeLyricEffectTitle, tvUpdatePushTitle, tvAutoThemeTitle, tvVolumeNormalizeTitle, tvBootAutoStartTitle, tvLyricFollowTitle, tvClearCacheTitle, tvRadioProbeTitle, tvRadioProbeDesc;
-    private TextView tvNightDesc, tvStyleDesc, tvBgSkinDesc, tvFloatDesc, tvSpectrumDesc, tvLyricDesc, tvLocalCoverDesc, tvLocalLyricDesc, tvAutoResumeDesc, tvAutoResumeLyricEffectDesc, tvUpdatePushDesc, tvAutoThemeDesc, tvVolumeNormalizeDesc, tvBootAutoStartDesc, tvLyricFollowDesc, tvClearCacheDesc, tvLyricShareTitle, tvLyricShareDesc;
+    private TextView tvNightTitle, tvBgSkinTitle, tvFloatTitle, tvSpectrumTitle, tvLyricTitle, tvLocalCoverTitle, tvLocalLyricTitle, tvAutoResumeTitle, tvAutoResumeLyricEffectTitle, tvUpdatePushTitle, tvAutoThemeTitle, tvVolumeNormalizeTitle, tvBootAutoStartTitle, tvLyricFollowTitle, tvClearCacheTitle, tvRadioProbeTitle, tvRadioProbeDesc;
+    private TextView tvNightDesc, tvBgSkinDesc, tvFloatDesc, tvSpectrumDesc, tvLyricDesc, tvLocalCoverDesc, tvLocalLyricDesc, tvAutoResumeDesc, tvAutoResumeLyricEffectDesc, tvUpdatePushDesc, tvAutoThemeDesc, tvVolumeNormalizeDesc, tvBootAutoStartDesc, tvLyricFollowDesc, tvClearCacheDesc, tvLyricShareTitle, tvLyricShareDesc;
     /** 歌词大小（横竖屏各自档位：标题/描述/行标签/数值/±按钮） */
     private TextView tvLyricSizeTitle, tvLyricSizeDesc, tvLyricSizeLandLabel, tvLyricSizePortraitLabel;
     private TextView tvLyricSizeLandValue, tvLyricSizePortraitValue;
@@ -245,7 +243,6 @@ public class SettingsFragment extends BaseFloatFragment {
         setupStoragePermission(view);
         setupNightModeSwitch(view);
         setupAutoTheme(view);
-        setupStyleSelector(view);
         setupBgSkinSelector(view);
         setupEffectWallpaperSelector(view);
         setupFloatWindowSwitch(view);
@@ -341,10 +338,6 @@ public class SettingsFragment extends BaseFloatFragment {
                         .navigateTo(new HelpFragment(), true);
             }
         });
-        styleTabs[0] = view.findViewById(R.id.style_tab_0);
-        styleTabs[1] = view.findViewById(R.id.style_tab_1);
-        styleTabs[2] = view.findViewById(R.id.style_tab_2);
-        styleTabs[3] = view.findViewById(R.id.style_tab_3);
         bgSkinTabs[0] = view.findViewById(R.id.bg_skin_tab_0);
         bgSkinTabs[1] = view.findViewById(R.id.bg_skin_tab_1);
         bgSkinTabs[2] = view.findViewById(R.id.bg_skin_tab_2);
@@ -389,13 +382,13 @@ public class SettingsFragment extends BaseFloatFragment {
                 : (isNightMode ? ThemeColors.nightDivider() : ThemeColors.dayDivider());
         tvTitle.setTextColor(tc);
         // 刷新所有标题（含壁纸选择行：可操作项，与扫描按钮同用标题色）
-        TextView[] titles = {tvNightTitle, tvAutoThemeTitle, tvStyleTitle, tvBgSkinTitle, tvEffectWallpaperTitle, rowPickWallpaper, tvFloatTitle, tvSpectrumTitle,
+        TextView[] titles = {tvNightTitle, tvAutoThemeTitle, tvBgSkinTitle, tvEffectWallpaperTitle, rowPickWallpaper, tvFloatTitle, tvSpectrumTitle,
                 tvLyricTitle, tvLyricSizeTitle, tvTitleSizeTitle, tvScanTitle, tvStoragePermTitle, btnStoragePerm, tvLocalCoverTitle, tvLocalLyricTitle, tvAutoResumeTitle, tvAutoResumeLyricEffectTitle, tvUpdatePushTitle,                 tvVolumeNormalizeTitle, tvBootAutoStartTitle, tvAutoHideControlsTitle, tvLyricFollowTitle, tvClearCacheTitle, tvRadioProbeTitle,
                 cbClearMusic, cbClearCover, cbClearLyric};
         for (TextView t : titles) if (t != null) t.setTextColor(tc);
         applyCheckBoxTint(cbClearMusic, cbClearCover, cbClearLyric);
         // 刷新所有描述
-        TextView[] descs = {tvNightDesc, tvAutoThemeDesc, tvStyleDesc, tvBgSkinDesc, tvEffectWallpaperDesc, tvFloatDesc, tvSpectrumDesc,
+        TextView[] descs = {tvNightDesc, tvAutoThemeDesc, tvBgSkinDesc, tvEffectWallpaperDesc, tvFloatDesc, tvSpectrumDesc,
                 tvLyricDesc, tvLyricSizeDesc, tvTitleSizeDesc, tvLyricSizeLandLabel, tvLyricSizePortraitLabel, tvLyricSizeLandValue, tvLyricSizePortraitValue,
                 btnLyricSizeLandMinus, btnLyricSizeLandPlus, btnLyricSizePortraitMinus, btnLyricSizePortraitPlus,
                 tvTitleSizeLandLabel, tvTitleSizePortraitLabel, tvTitleSizeLandValue, tvTitleSizePortraitValue,
@@ -405,8 +398,6 @@ public class SettingsFragment extends BaseFloatFragment {
         // 时间选择行文字
         TextView[] timeTexts = {tvDayStartLabel, tvDayStartValue, tvTimeSeparator, tvNightStartLabel, tvNightStartValue};
         for (TextView t : timeTexts) if (t != null) t.setTextColor(ts);
-        // 风格 tab 颜色
-        updateStyleTabColors();
         // 背景皮肤 tab 颜色
         updateBgSkinTabColors();
         // 歌词动效壁纸 tab 颜色与状态文案
@@ -675,39 +666,6 @@ public class SettingsFragment extends BaseFloatFragment {
         switchView.setTrackTintList(new android.content.res.ColorStateList(states, new int[]{trackColor, trackColor}));
     }
 
-    private void setupStyleSelector(View view) {
-        tvStyleTitle = view.findViewById(R.id.tv_style_title);
-        tvStyleDesc = view.findViewById(R.id.tv_style_desc);
-
-        currentStyleIndex = ThemeColors.getStyleIndex();
-        applyItemTheme(tvStyleTitle, tvStyleDesc);
-        updateStyleTabColors();
-
-        for (int i = 0; i < 4; i++) {
-            final int index = i;
-            styleTabs[i].setOnClickListener(v -> {
-                if (index == currentStyleIndex) return;
-                ThemeColors.setStyle(requireContext(), index);
-                currentStyleIndex = index;
-                isNightMode = requireContext().getSharedPreferences("theme", Context.MODE_PRIVATE)
-                        .getBoolean("isNight", true);
-                applyTheme();
-                Toast.makeText(requireContext(), ThemeColors.getStyle().name, Toast.LENGTH_SHORT).show();
-            });
-        }
-    }
-
-    private void updateStyleTabColors() {
-        if (tvStyleTitle == null) return;
-        int activeColor = isNightMode ? ThemeColors.nightTabActive() : ThemeColors.dayTabActive();
-        int inactiveColor = isNightMode ? ThemeColors.nightTabInactive() : ThemeColors.dayTabInactive();
-        for (int i = 0; i < 4; i++) {
-            boolean selected = (i == currentStyleIndex);
-            styleTabs[i].setTextColor(selected ? activeColor : inactiveColor);
-            styleTabs[i].setTypeface(null, selected ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
-        }
-    }
-
     private void setupBgSkinSelector(View view) {
         tvBgSkinTitle = view.findViewById(R.id.tv_bg_skin_title);
         tvBgSkinDesc = view.findViewById(R.id.tv_bg_skin_desc);
@@ -724,7 +682,7 @@ public class SettingsFragment extends BaseFloatFragment {
                 prefs.edit().putInt(KEY_BG_SKIN, index).apply();
                 currentBgSkinIndex = index;
                 updateBgSkinTabColors();
-                String[] names = {"默认模式", "双色光晕", "烟雾", "极光", "星空", "月夜"};
+                String[] names = {"默认", "双色", "烟雾", "极光", "星空", "月夜"};
                 Toast.makeText(requireContext(), names[index], Toast.LENGTH_SHORT).show();
             });
         }
@@ -733,7 +691,7 @@ public class SettingsFragment extends BaseFloatFragment {
     private void updateBgSkinTabColors() {
         if (tvBgSkinTitle == null) return;
         int activeColor = isNightMode ? ThemeColors.nightTabActive() : ThemeColors.dayTabActive();
-        int inactiveColor = isNightMode ? ThemeColors.nightTabInactive() : ThemeColors.dayTabInactive();
+        int inactiveColor = secondaryColor();
 
         for (int i = 0; i < 6; i++) {
             boolean selected = (i == currentBgSkinIndex);
@@ -799,7 +757,7 @@ public class SettingsFragment extends BaseFloatFragment {
     private void updateWallpaperTabColors() {
         if (tvEffectWallpaperTitle == null) return;
         int activeColor = isNightMode ? ThemeColors.nightTabActive() : ThemeColors.dayTabActive();
-        int inactiveColor = isNightMode ? ThemeColors.nightTabInactive() : ThemeColors.dayTabInactive();
+        int inactiveColor = secondaryColor();
         for (int i = 0; i < 2; i++) {
             if (wallpaperModeTabs[i] == null) continue;
             boolean selected = ((i == 1) == currentWallpaperMode);
@@ -1554,7 +1512,7 @@ public class SettingsFragment extends BaseFloatFragment {
         // 各条目行 paddingVertical 12dp
         int itemPad = dpScaled(12);
         int[] itemIds = {R.id.item_scan_music, R.id.item_storage_permission, R.id.item_night_mode,
-                R.id.item_auto_theme, R.id.item_style, R.id.item_bg_skin, R.id.item_float_window, R.id.item_spectrum,
+                R.id.item_auto_theme, R.id.item_bg_skin, R.id.item_float_window, R.id.item_spectrum,
                 R.id.item_auto_resume, R.id.item_local_cover, R.id.item_local_lyric, R.id.item_lyric_color, R.id.item_lyric_size, R.id.item_title_size,
                 R.id.item_volume_normalize, R.id.item_boot_auto_start, R.id.item_auto_hide_controls, R.id.item_clear_cache};
         for (int id : itemIds) {
@@ -1563,12 +1521,12 @@ public class SettingsFragment extends BaseFloatFragment {
         }
 
         // 条目标题 16sp、描述 12sp（含描述上边距 2dp）
-        TextView[] titles = {tvScanTitle, tvStoragePermTitle, tvNightTitle, tvAutoThemeTitle, tvStyleTitle,
+        TextView[] titles = {tvScanTitle, tvStoragePermTitle, tvNightTitle, tvAutoThemeTitle,
                 tvBgSkinTitle, tvFloatTitle, tvSpectrumTitle, tvAutoResumeTitle, tvLocalCoverTitle, tvLocalLyricTitle, tvLyricTitle, tvLyricSizeTitle, tvTitleSizeTitle,
                 tvClearCacheTitle,
                 cbClearMusic, cbClearCover, cbClearLyric,
                 tvVolumeNormalizeTitle, tvBootAutoStartTitle, tvAutoHideControlsTitle};
-        TextView[] descs = {tvScanDesc, tvStoragePermDesc, tvNightDesc, tvAutoThemeDesc, tvStyleDesc,
+        TextView[] descs = {tvScanDesc, tvStoragePermDesc, tvNightDesc, tvAutoThemeDesc,
                 tvBgSkinDesc, tvFloatDesc, tvSpectrumDesc, tvAutoResumeDesc, tvLocalCoverDesc, tvLocalLyricDesc, tvLyricDesc, tvLyricSizeDesc, tvTitleSizeDesc,
                 tvClearCacheDesc,
                 tvVolumeNormalizeDesc, tvBootAutoStartDesc, tvAutoHideControlsDesc};;
@@ -1582,8 +1540,8 @@ public class SettingsFragment extends BaseFloatFragment {
             p.topMargin = dpScaled(2);
             d.setLayoutParams(p);
         }
-        // 风格/背景皮肤/歌词颜色描述下边距 8dp
-        for (TextView d : new TextView[]{tvStyleDesc, tvBgSkinDesc, tvLyricDesc}) {
+        // 背景皮肤/歌词颜色描述下边距 8dp
+        for (TextView d : new TextView[]{tvBgSkinDesc, tvLyricDesc}) {
             if (d == null) continue;
             LinearLayout.LayoutParams p = (LinearLayout.LayoutParams) d.getLayoutParams();
             p.bottomMargin = dpScaled(8);
@@ -1623,13 +1581,8 @@ public class SettingsFragment extends BaseFloatFragment {
         pbp.width = pbp.height = dpScaled(20);
         scanProgress.setLayoutParams(pbp);
 
-        // 风格选择条 36dp、tab 12sp；歌词颜色条 36dp、“默认”按钮 12sp
-        LinearLayout styleSelector = mRootView.findViewById(R.id.style_selector);
-        LinearLayout.LayoutParams slp = (LinearLayout.LayoutParams) styleSelector.getLayoutParams();
-        slp.height = dpScaled(36);
-        styleSelector.setLayoutParams(slp);
+        // 选择条 tab 12sp
         float tabSize = spScaled(12);
-        for (TextView tab : styleTabs) if (tab != null) tab.setTextSize(TypedValue.COMPLEX_UNIT_PX, tabSize);
         // 背景皮肤选择条
         LinearLayout bgSkinSelector = mRootView.findViewById(R.id.bg_skin_selector);
         if (bgSkinSelector != null) {

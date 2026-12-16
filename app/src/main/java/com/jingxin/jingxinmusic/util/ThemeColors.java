@@ -26,14 +26,13 @@ public class ThemeColors {
         ThemeStyle.GRAY_PREMIUM
     };
 
-    /** 从 SharedPreferences 恢复风格 */
+    /** 从 SharedPreferences 恢复风格（界面风格已固定为春意盎然，忽略并清理历史选择） */
     public static void init(Context context) {
         contextRef = context.getApplicationContext();
+        currentStyleIndex = 0;
+        currentStyle = STYLES[0];
         SharedPreferences sp = contextRef.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        currentStyleIndex = sp.getInt(KEY_STYLE_INDEX, 0);
-        if (currentStyleIndex >= 0 && currentStyleIndex < STYLES.length) {
-            currentStyle = STYLES[currentStyleIndex];
-        }
+        if (sp.contains(KEY_STYLE_INDEX)) sp.edit().remove(KEY_STYLE_INDEX).apply();
     }
 
     /** 切换到下一个风格，返回新的风格索引 */

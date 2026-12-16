@@ -259,88 +259,6 @@
             android:layout_marginVertical="4dp"
             android:id="@+id/divider_mid" />
 
-        <!-- 界面风格选择 -->
-        <LinearLayout
-            android:id="@+id/item_style"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:paddingVertical="12dp">
-
-            <TextView
-                android:id="@+id/tv_style_title"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="界面风格"
-                android:textSize="16sp" />
-
-            <TextView
-                android:id="@+id/tv_style_desc"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="选择应用配色方案"
-                android:textSize="12sp"
-                android:layout_marginTop="2dp"
-                android:layout_marginBottom="8dp" />
-
-            <LinearLayout
-                android:id="@+id/style_selector"
-                android:layout_width="match_parent"
-                android:layout_height="36dp"
-                android:orientation="horizontal"
-                android:weightSum="4">
-
-                <TextView
-                    android:id="@+id/style_tab_0"
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:gravity="center"
-                    android:text="春意盎然"
-                    android:textSize="12sp"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:background="?attr/selectableItemBackgroundBorderless" />
-
-                <TextView
-                    android:id="@+id/style_tab_1"
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:gravity="center"
-                    android:text="蔚蓝天地"
-                    android:textSize="12sp"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:background="?attr/selectableItemBackgroundBorderless" />
-
-                <TextView
-                    android:id="@+id/style_tab_2"
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:gravity="center"
-                    android:text="万紫千红"
-                    android:textSize="12sp"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:background="?attr/selectableItemBackgroundBorderless" />
-
-                <TextView
-                    android:id="@+id/style_tab_3"
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:gravity="center"
-                    android:text="高级灰"
-                    android:textSize="12sp"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:background="?attr/selectableItemBackgroundBorderless" />
-
-            </LinearLayout>
-        </LinearLayout>
-
         <!-- 背景皮肤选择 -->
         <LinearLayout
             android:id="@+id/item_bg_skin"
@@ -378,7 +296,7 @@
                     android:layout_height="match_parent"
                     android:layout_weight="1"
                     android:gravity="center"
-                    android:text="默认模式"
+                    android:text="默认"
                     android:textSize="12sp"
                     android:clickable="true"
                     android:focusable="true"
@@ -390,7 +308,7 @@
                     android:layout_height="match_parent"
                     android:layout_weight="1"
                     android:gravity="center"
-                    android:text="双色光晕"
+                    android:text="双色"
                     android:textSize="12sp"
                     android:clickable="true"
                     android:focusable="true"
