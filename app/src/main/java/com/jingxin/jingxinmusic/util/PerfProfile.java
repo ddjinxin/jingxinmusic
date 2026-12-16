@@ -1,0 +1,64 @@
+package com.jingxin.jingxinmusic.util;
+
+import android.app.ActivityManager;
+import android.content.Context;
+import android.util.Log;
+
+/**
+ * 设备档位：动态背景（烟雾/极光）按总内存分两档。
+ *
+ * 低端档（总内存 ≤ 3.5G，如 2.7G 车机）：帧率 20fps、小画布分频加大、fbm 减一层；
+ * 其余：30fps 与原有画质。只降背景的成本，前景（歌词/频谱/封面）不变。
+ */
+public final class PerfProfile {
+
+    private static final String TAG = "BackdropPerf";
+    /** 低端阈值：总内存 ≤ 3.5G */
+    private static final long LOW_MEM = 3584L * 1024 * 1024;
+
+    private static int low = -1;
+
+    private PerfProfile() {
+    }
+
+    /** 进程内首次构造背景时调用一次；失败按高端档处理 */
+    public static synchronized void init(Context ctx) {
+        if (low >= 0) return;
+        long total = 0;
+        try {
+            ActivityManager am = (ActivityManager) ctx.getApplicationContext()
+                    .getSystemService(Context.ACTIVITY_SERVICE);
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            total = mi.totalMem;
+            low = (total > 0 && total <= LOW_MEM) || am.isLowRamDevice() ? 1 : 0;
+        } catch (Throwable e) {
+            low = 0;
+        }
+        Log.i(TAG, "lowEnd=" + (low == 1) + " totalMem=" + (total >> 20) + "MB");
+    }
+
+    public static boolean lowEnd() {
+        return low == 1;
+    }
+
+    /** 帧间隔：低端 20fps，其余 30fps */
+    public static int frameMs() {
+        return lowEnd() ? 50 : 33;
+    }
+
+    /** 烟雾小画布分频：画布高 = 视口高 / div */
+    public static int fogDiv() {
+        return lowEnd() ? 10 : 8;
+    }
+
+    /** 极光小画布分频 */
+    public static int polarDiv() {
+        return lowEnd() ? 8 : 6;
+    }
+
+    /** fbm 层数：低端 4 层（最高一层振幅只剩 0.03，小画布放大后本就不可辨） */
+    public static int fbmOctaves() {
+        return lowEnd() ? 4 : 5;
+    }
+}

@@ -6,6 +6,8 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
 
+import com.jingxin.jingxinmusic.util.PerfProfile;
+
 /**
  * 烟雾动态背景（严格移植 Cloudy fog shader → Canvas 绘制）
  *
@@ -26,14 +28,20 @@ import android.graphics.RectF;
  */
 public class FogBackdropView extends BackdropViewBase {
 
-    private static final int DIV = 8;
-
     // 浮尘：按视口原始像素单独画一层（同 Cloudy 星星层做法），不受小画布放大影响
     private static final int DUST_SPRITE = 24;
     private static final float DUST_SIGMA = 6f;
     private final Paint dustPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final RectF dustDst = new RectF();
     private Bitmap dustSprite;
+
+    /** fbm 层数（低端机 4 层；最上一层振幅只剩 0.03，小画布放大后不可辨） */
+    private final int octaves = PerfProfile.fbmOctaves();
+
+    /** 径向光晕只跟像素位置有关：按小画布尺寸预生成一张系数表，逐像素改为查表 */
+    private float[] glowLut;
+    private int glowW, glowH;
+    private boolean glowNight;
 
     private int deep, fog;
 
@@ -45,7 +53,7 @@ public class FogBackdropView extends BackdropViewBase {
 
     @Override
     protected int div() {
-        return DIV;
+        return PerfProfile.fogDiv();
     }
 
     // ===== 取色（原版 fogColors；白天另做亮调）=====
@@ -89,15 +97,15 @@ public class FogBackdropView extends BackdropViewBase {
         final int dr = (deep >> 16) & 0xFF, dg = (deep >> 8) & 0xFF, db = deep & 0xFF;
         final int fr = (fog >> 16) & 0xFF, fg = (fog >> 8) & 0xFF, fb = fog & 0xFF;
         final float lo = 0.3f - 0.06f * b;
-        // 暗角强度分日夜：白天背景本来就亮，同样乘 0.55 会把四角压灰、黑键反而变浑
-        final float glowBase = night ? 1.08f : 1.03f;
-        final float glowAmt = night ? 0.45f : 0.16f;
+        // 常量区间的除法改预先取倒数
+        final float invCloud = 1f / (0.78f - lo);
+        final float invBank = 1f / 0.35f;
+        ensureGlow(w, h);
         for (int y = 0; y < h; y++) {
             final float py = (y + 0.5f) * scale;
             final float uvy = (y + 0.5f) / h;
             // 纵向权重：略高于中线最浓，顶端与底部控件处变稀
             final float m = smoothstep(-0.1f, 0.4f, uvy) * (1f - 0.5f * smoothstep(0.65f, 1f, uvy));
-            final float gy = (uvy - 0.42f) * 1.25f;
             final int base = y * w;
             for (int x = 0; x < w; x++) {
                 final float pxx = (x + 0.5f) * scale;
@@ -107,28 +115,51 @@ public class FogBackdropView extends BackdropViewBase {
                 final float f = fbm(pxx + 0.9f * qx, py + rise + 0.9f * qy);
                 // 大团
                 final float bank = fbm(pxx * 0.45f + 3.7f, py * 0.45f + rise * 0.6f);
-                final float cloud = smoothstep(lo, 0.78f, f)
-                        * (0.45f + 0.75f * smoothstep(0.3f, 0.65f, bank));
+                final float cloud = sstep(lo, invCloud, f) * (0.45f + 0.75f * sstep(0.3f, invBank, bank));
                 final float k = Math.min(cloud * m * (0.85f + 0.35f * b), 1f);
-                float r = dr + (fr - dr) * k;
-                float g = dg + (fg - dg) * k;
-                float bl = db + (fb - db) * k;
-                // 径向光晕，四周压暗
-                final float gx = (x + 0.5f) / w - 0.5f;
-                final float gl = (float) Math.sqrt(gx * gx + gy * gy);
-                final float glow = glowBase - glowAmt * smoothstep(0.2f, 0.85f, gl);
-                r *= glow;
-                g *= glow;
-                bl *= glow;
-                out[base + x] = 0xFF000000 | (byte255(r / 255f) << 16)
-                        | (byte255(g / 255f) << 8) | byte255(bl / 255f);
+                final float glow = glowLut[base + x];
+                final float r = (dr + (fr - dr) * k) * glow;
+                final float g = (dg + (fg - dg) * k) * glow;
+                final float bl = (db + (fb - db) * k) * glow;
+                out[base + x] = 0xFF000000 | (clampByte(r) << 16)
+                        | (clampByte(g) << 8) | clampByte(bl);
             }
         }
     }
 
-    private static float fbm(float x, float y) {
+    /** 径向光晕（原式逐像素算 sqrt 与 smoothstep）：只跟归一化位置有关，按尺寸预生成 */
+    private void ensureGlow(int w, int h) {
+        if (glowLut != null && glowW == w && glowH == h && glowNight == night) return;
+        if (glowLut == null || glowLut.length != w * h) glowLut = new float[w * h];
+        glowW = w;
+        glowH = h;
+        glowNight = night;
+        // 暗角强度分日夜：白天背景本来就亮，同样乘 0.55 会把四角压灰、黑键反而变浑
+        final float glowBase = night ? 1.08f : 1.03f;
+        final float glowAmt = night ? 0.45f : 0.16f;
+        for (int y = 0; y < h; y++) {
+            final float uvy = (y + 0.5f) / h;
+            final float gy = (uvy - 0.42f) * 1.25f;
+            final int base = y * w;
+            for (int x = 0; x < w; x++) {
+                final float gx = (x + 0.5f) / w - 0.5f;
+                final float gl = (float) Math.sqrt(gx * gx + gy * gy);
+                glowLut[base + x] = glowBase - glowAmt * smoothstep(0.2f, 0.85f, gl);
+            }
+        }
+    }
+
+    /** smoothstep，除法换成乘预先取好的倒数（区间两端固定时等价） */
+    private static float sstep(float a, float inv, float v) {
+        if (v <= a) return 0f;
+        final float t = (v - a) * inv;
+        if (t >= 1f) return 1f;
+        return t * t * (3f - 2f * t);
+    }
+
+    private float fbm(float x, float y) {
         float v = 0, amp = 0.5f;
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < octaves; i++) {
             v += amp * noise(x, y);
             x = x * 2.03f + 1.7f;
             y = y * 2.03f + 9.2f;

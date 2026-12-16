@@ -6,6 +6,8 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
 
+import com.jingxin.jingxinmusic.util.PerfProfile;
+
 /**
  * 极光动态背景（移植 Cloudy auroraSource → Canvas 逐像素绘制）
  *
@@ -26,9 +28,13 @@ import android.graphics.RectF;
  *   越靠近越暗，另加一层涟漪高光
  * - 星层：三层稀疏星点（cell 44/96/230 DIP），地平线以下消隐，各自明灭
  *
- * 小画布 div=6：极光每像素约 10 次 noise（天空两条帷幕、湖面重算天空），
- * 与烟雾 div=8 的 20 次 noise 负载同级；细光柱的时间项降到原版 0.4 倍，
- * 避免小画布上跳点。星层按视口原始像素单独画（小画布放大后星点会糊成团）。
+ * 性能结构（公式与逐像素重算完全等价，只是把能提到列上的都提到列上）：
+ * - 帷幕除纵向 exp 衰减外所有量都只跟 x 有关（xs/w1/w2/press/hem/u/fine/broad/
+ *   surge/beat/life/power/reach/ray），每帧按列算一次；
+ * - 逐像素只剩 d = hem - y 与两个衰减，衰减按列乘固定比例逐行递推
+ *   （exp(-up·k) 在 y 方向等比，逐行乘 exp(-step·k) 等价，省掉每像素两次 exp）；
+ * - 天空行结果缓存一份（归一化 rgb），湖面倒影双线性采样它，不再整段重算天空；
+ * - 整条链路在 0~1 归一化域里算，终点只做一次 ×255，省掉逐像素 ÷255。
  *
  * 调色板跟随首页渐变主色相（与烟雾、双色光晕同一套规则）：
  * 夜间沿用原版比例（deep v0.13、A 满亮、B 色相 +28°、C 近白）；
@@ -36,18 +42,25 @@ import android.graphics.RectF;
  */
 public class PolarBackdropView extends BackdropViewBase {
 
-    private static final int DIV = 6;
     /** 地平线（天空 80%，湖面 20%） */
     private static final float HORIZON = 0.8f;
 
     /** 星层亮度：原版 aurora 场景 stars=0.75 作用在三层密度上 */
     private static final float STAR_DENSE = 0.75f;
 
-    private int deep, a, b, c;
+    private int deepColor, colorA, colorB, colorC;
 
-    // 逐像素复用的临时色，避免每像素分配
-    private final float[] cur = new float[3];
-    private final float[] skyC = new float[3];
+    // ===== 逐列不变量（每帧重算一次；下标 0 = 远帷幕 n=1，1 = 近帷幕 n=0）=====
+    private float[][] colHem, colVsc, colRay, colHotK, colReachLo, colReachHi,
+            colBody, colBodyRatio, colHot;
+    private float[] hillX;
+    private int colW;
+    private float colAspect;
+    private float hotRatio;
+
+    // 天空行缓存（rgb 交错，归一化 0~1），供湖面倒影采样
+    private float[] skyBuf;
+    private int skyW, skyRows;
 
     // 星点贴图
     private static final int STAR_SPRITE = 24;
@@ -63,7 +76,7 @@ public class PolarBackdropView extends BackdropViewBase {
 
     @Override
     protected int div() {
-        return DIV;
+        return PerfProfile.polarDiv();
     }
 
     // ===== 取色（原版 sceneColors 的 aurora 分支）=====
@@ -96,147 +109,277 @@ public class PolarBackdropView extends BackdropViewBase {
             nb = hsvColor(h + 28f, s * 0.45f, 0.74f);
             nc = hsvColor(h, s * 0.15f, 0.99f);
         }
-        if (nd == deep && na == a && nb == b && nc == c) return false;
-        deep = nd;
-        a = na;
-        b = nb;
-        c = nc;
+        if (nd == deepColor && na == colorA && nb == colorB && nc == colorC) return false;
+        deepColor = nd;
+        colorA = na;
+        colorB = nb;
+        colorC = nc;
         return true;
     }
 
-    // ===== 帷幕（原版 curtain）=====
+    // ===== 逐列不变量 =====
 
-    /** 一条帷幕在 (x, y) 处的光，n=1 为远、n=0 为近；早退：下缘以上 0.08 内无光 */
-    private void curtain(float x, float y, float t, float n, float[] out) {
-        final float xs = x * (1f + 0.6f * n) + n * 3.7f;
-        final float w1 = xs * 1.7f + t * 0.15f + n * 2.1f;
-        final float w2 = xs * 3.9f - t * 0.23f + n * 4.7f;
-        final float u = xs + 0.2f * (float) Math.sin(w1) + 0.08f * (float) Math.sin(w2);
-        final float press = 1f / (0.35f + Math.abs(1f + 0.34f * (float) Math.cos(w1)
-                + 0.312f * (float) Math.cos(w2)));
-        final float hem = 0.52f - 0.25f * n
-                + 0.085f * (float) Math.sin(xs * 0.8f + t * 0.1f + n)
-                + 0.05f * (float) Math.sin(u * 2.3f - t * 0.18f);
-        final float d = hem - y;
-        if (d < -0.08f) {
-            out[0] = 0;
-            out[1] = 0;
-            out[2] = 0;
-            return;
-        }
-        // 细噪声时间项降到原版 0.4 倍（0.3→0.12、0.45→0.18）：小画布像素粗，跑快了会跳点
-        final float fine = 0.6f * noise(u * 13f, t * 0.12f + n * 7f)
-                + 0.4f * noise(u * 31f + 4f, t * 0.18f);
-        final float broad = noise(u * 4f + n * 11f, t * 0.16f);
-        // 光沿帷幕流动，成段明灭，低音让 beat 段更亮
-        final float surge = smoothstep(0.3f, 0.8f, noise(u * 0.8f - t * 0.3f, t * 0.06f + n * 3f));
-        final float beat = smoothstep(0.35f, 0.75f, noise(u * 1.6f - t * 1.1f, n * 5f));
-        final float life = 0.3f + 0.7f * smoothstep(0.28f, 0.62f,
-                noise(xs * 0.45f + 3f + n * 9f, t * 0.045f));
-        final float power = life * (0.55f + 0.7f * surge + 0.7f * bass * beat);
-        // 有些光柱爬得比别的远得多
-        final float reach = (0.3f + 1.3f * broad * broad) * (0.7f + 0.5f * surge + 0.4f * bass);
-        final float up = Math.max(d, 0f);
-        final float body = (float) Math.exp(-up * (2.7f + 2.6f * n) / reach);
-        final float hot = (float) Math.exp(-up * 30f);
-        final float ray = 0.3f + 0.7f * smoothstep(0.25f, 0.75f, 0.5f * broad + 0.5f * fine);
-        final float v = smoothstep(-0.08f, 0.012f, d)
-                * (body * ray + 0.3f * hot * (0.55f + 0.45f * fine))
-                * press * power * (0.66f - 0.28f * n);
-        final float k = smoothstep(0.02f * reach, 0.5f * reach, up);
-        final float kc = 0.35f * hot;
-        // 按高度 A→B，下缘混 C 提亮
-        final float ar = a >> 16 & 0xFF, ag = a >> 8 & 0xFF, ab = a & 0xFF;
-        final float br = b >> 16 & 0xFF, bg = b >> 8 & 0xFF, bb = b & 0xFF;
-        final float cr = c >> 16 & 0xFF, cg = c >> 8 & 0xFF, cb = c & 0xFF;
-        out[0] = lerp(lerp(ar, br, k), cr, kc) * v;
-        out[1] = lerp(lerp(ag, bg, k), cg, kc) * v;
-        out[2] = lerp(lerp(ab, bb, k), cb, kc) * v;
-    }
-
-    /** 光叠加（原版 screen）：永不越过白，已经亮处加得轻。入参/出参都是 0~255 分量 */
-    private static void screen(float[] cc, float[] light) {
-        for (int i = 0; i < 3; i++) {
-            final float base = cc[i] / 255f;
-            final float l = Math.min(light[i] / 255f, 1f);
-            cc[i] = (1f - (1f - base) * (1f - l)) * 255f;
+    /** 列缓存按宽度与长宽比分配；山脊只跟 x 有关且不含时间，随尺寸缓存一次 */
+    private void ensureColumns(int w, float aspect) {
+        if (colW == w && colAspect == aspect) return;
+        colW = w;
+        colAspect = aspect;
+        colHem = alloc(w);
+        colVsc = alloc(w);
+        colRay = alloc(w);
+        colHotK = alloc(w);
+        colReachLo = alloc(w);
+        colReachHi = alloc(w);
+        colBody = alloc(w);
+        colBodyRatio = alloc(w);
+        colHot = alloc(w);
+        hillX = new float[w];
+        final float invW = 1f / w;
+        for (int x = 0; x < w; x++) {
+            final float ux = (x + 0.5f) * invW * aspect;
+            hillX[x] = HORIZON - 0.003f
+                    - 0.02f * noise(ux * 1.4f + 3f, 1f)
+                    - 0.007f * noise(ux * 5f, 7f);
         }
     }
 
-    /** 天空在 (x, y) 处的颜色，含两条帷幕与山脊 */
-    private void sky(float x, float y, float t, float[] out) {
-        final float dr = deep >> 16 & 0xFF, dg = deep >> 8 & 0xFF, db = deep & 0xFF;
-        final float ar = a >> 16 & 0xFF, ag = a >> 8 & 0xFF, ab = a & 0xFF;
-        // 夜越深越亮，地平线附近被极光照亮
-        final float base = 0.6f + 0.75f * y * y;
-        final float glow = 0.07f * smoothstep(0.4f, HORIZON, y) * (0.7f + 0.6f * bass);
-        out[0] = dr * base + ar * glow;
-        out[1] = dg * base + ag * glow;
-        out[2] = db * base + ab * glow;
-        curtain(x, y, t, 1f, cur);
-        screen(out, cur);
-        curtain(x, y, t, 0f, cur);
-        screen(out, cur);
-        // 山脊：地平线上一条噪声曲线，压到深处色 0.4
-        final float hill = HORIZON - 0.003f
-                - 0.02f * noise(x * 1.4f + 3f, 1f)
-                - 0.007f * noise(x * 5f, 7f);
-        final float hk = smoothstep(0f, 0.005f, y - hill);
-        out[0] = lerp(out[0], dr * 0.4f, hk);
-        out[1] = lerp(out[1], dg * 0.4f, hk);
-        out[2] = lerp(out[2], db * 0.4f, hk);
+    private static float[][] alloc(int w) {
+        return new float[][]{new float[w], new float[w]};
     }
 
-    // ===== 逐像素（原版 Fragment）=====
+    /** 每帧按列重算帷幕的列不变量，并摆好纵向衰减的起始值与比例 */
+    private void buildColumns(int w, float aspect, float t, float bassK, float stepY) {
+        final float invW = 1f / w;
+        final float y0 = 0.5f * stepY;
+        for (int i = 0; i < 2; i++) {
+            final float n = i == 0 ? 1f : 0f;   // 0=远帷幕，1=近帷幕
+            final float[] hem = colHem[i], vsc = colVsc[i], ray = colRay[i], hk = colHotK[i];
+            final float[] rlo = colReachLo[i], rhi = colReachHi[i];
+            final float[] bd = colBody[i], br = colBodyRatio[i], ht = colHot[i];
+            for (int x = 0; x < w; x++) {
+                final float ux = (x + 0.5f) * invW * aspect;
+                final float xs = ux * (1f + 0.6f * n) + n * 3.7f;
+                final float w1 = xs * 1.7f + t * 0.15f + n * 2.1f;
+                final float w2 = xs * 3.9f - t * 0.23f + n * 4.7f;
+                final float u = xs + 0.2f * (float) Math.sin(w1) + 0.08f * (float) Math.sin(w2);
+                final float press = 1f / (0.35f + Math.abs(1f + 0.34f * (float) Math.cos(w1)
+                        + 0.312f * (float) Math.cos(w2)));
+                final float hemV = 0.52f - 0.25f * n
+                        + 0.085f * (float) Math.sin(xs * 0.8f + t * 0.1f + n)
+                        + 0.05f * (float) Math.sin(u * 2.3f - t * 0.18f);
+                // 细噪声时间项降到原版 0.4 倍（0.3→0.12、0.45→0.18）：小画布像素粗，跑快了会跳点
+                final float fine = 0.6f * noise(u * 13f, t * 0.12f + n * 7f)
+                        + 0.4f * noise(u * 31f + 4f, t * 0.18f);
+                final float broad = noise(u * 4f + n * 11f, t * 0.16f);
+                // 光沿帷幕流动，成段明灭，低音让 beat 段更亮
+                final float surge = smoothstep(0.3f, 0.8f, noise(u * 0.8f - t * 0.3f, t * 0.06f + n * 3f));
+                final float beat = smoothstep(0.35f, 0.75f, noise(u * 1.6f - t * 1.1f, n * 5f));
+                final float life = 0.3f + 0.7f * smoothstep(0.28f, 0.62f,
+                        noise(xs * 0.45f + 3f + n * 9f, t * 0.045f));
+                final float power = life * (0.55f + 0.7f * surge + 0.7f * bassK * beat);
+                // 有些光柱爬得比别的远得多
+                final float reach = (0.3f + 1.3f * broad * broad) * (0.7f + 0.5f * surge + 0.4f * bassK);
+                final float inv = (2.7f + 2.6f * n) / reach;
+                final float up0 = Math.max(hemV - y0, 0f);
+                hem[x] = hemV;
+                vsc[x] = press * power * (0.66f - 0.28f * n);
+                ray[x] = 0.3f + 0.7f * smoothstep(0.25f, 0.75f, 0.5f * broad + 0.5f * fine);
+                hk[x] = 0.3f * (0.55f + 0.45f * fine);
+                rlo[x] = 0.02f * reach;
+                rhi[x] = 0.5f * reach;
+                bd[x] = (float) Math.exp(-up0 * inv);
+                br[x] = (float) Math.exp(stepY * inv);
+                ht[x] = (float) Math.exp(-up0 * 30f);
+            }
+        }
+        // 下缘亮边的衰减比例与列无关
+        hotRatio = (float) Math.exp(stepY * 30f);
+    }
+
+    // ===== 逐像素 =====
 
     @Override
-    protected void render(int[] out, int w, int h, float t, float b) {
+    protected void render(int[] out, int w, int h, float t, float bassK) {
         final float aspect = (float) w / h;
         final float invW = 1f / w, invH = 1f / h;
-        final float dr = (deep >> 16 & 0xFF) * 0.06f;
-        final float dg = (deep >> 8 & 0xFF) * 0.06f;
-        final float db = (deep & 0xFF) * 0.06f;
-        final float ar = a >> 16 & 0xFF, ag = a >> 8 & 0xFF, ab = a & 0xFF;
-        for (int y = 0; y < h; y++) {
+        ensureColumns(w, aspect);
+        // 天空行数：与原版逐行判 uy < HORIZON 完全一致
+        int skyRowsL = 0;
+        while ((skyRowsL + 0.5f) * invH < HORIZON) skyRowsL++;
+        final int rowsSky = Math.max(1, skyRowsL);
+        ensureSkyBuf(w, rowsSky);
+        buildColumns(w, aspect, t, bassK, invH);
+
+        final float dr01 = (deepColor >> 16 & 0xFF) * INV255;
+        final float dg01 = (deepColor >> 8 & 0xFF) * INV255;
+        final float db01 = (deepColor & 0xFF) * INV255;
+        final float aR = (colorA >> 16 & 0xFF) * INV255, aG = (colorA >> 8 & 0xFF) * INV255,
+                aB = (colorA & 0xFF) * INV255;
+        final float bR = (colorB >> 16 & 0xFF) * INV255, bG = (colorB >> 8 & 0xFF) * INV255,
+                bB = (colorB & 0xFF) * INV255;
+        final float cR = (colorC >> 16 & 0xFF) * INV255, cG = (colorC >> 8 & 0xFF) * INV255,
+                cB = (colorC & 0xFF) * INV255;
+        final float dabR = bR - aR, dabG = bG - aG, dabB = bB - aB;
+        // 山脊压到的深处色 ×0.4、湖面加的一层深处色 ×0.06
+        final float hillR = dr01 * 0.4f, hillG = dg01 * 0.4f, hillB = db01 * 0.4f;
+        final float addR = dr01 * 0.06f, addG = dg01 * 0.06f, addB = db01 * 0.06f;
+        // 两条帷幕的列数组
+        final float[] hem0 = colHem[0], hem1 = colHem[1];
+        final float[] vsc0 = colVsc[0], vsc1 = colVsc[1];
+        final float[] ray0 = colRay[0], ray1 = colRay[1];
+        final float[] hk0 = colHotK[0], hk1 = colHotK[1];
+        final float[] lo0 = colReachLo[0], lo1 = colReachLo[1];
+        final float[] hi0 = colReachHi[0], hi1 = colReachHi[1];
+        final float[] bd0 = colBody[0], bd1 = colBody[1];
+        final float[] br0 = colBodyRatio[0], br1 = colBodyRatio[1];
+        final float[] ht0 = colHot[0], ht1 = colHot[1];
+        final float[] hill = hillX;
+
+        // ---- 天空 ----
+        for (int y = 0; y < rowsSky; y++) {
             final float uy = (y + 0.5f) * invH;
+            // 夜越深越亮，地平线附近被极光照亮（逐行常量）
+            final float baseK = 0.6f + 0.75f * uy * uy;
+            final float glowK = 0.07f * smoothstep(0.4f, HORIZON, uy) * (0.7f + 0.6f * bassK);
+            final float sR = dr01 * baseK + aR * glowK;
+            final float sG = dg01 * baseK + aG * glowK;
+            final float sB = db01 * baseK + aB * glowK;
             final int row = y * w;
-            if (uy < HORIZON) {
-                for (int x = 0; x < w; x++) {
-                    sky((x + 0.5f) * invW * aspect, uy, t, skyC);
-                    rowSet(out, row + x, skyC[0], skyC[1], skyC[2]);
+            final int srow = row * 3;
+            for (int x = 0; x < w; x++) {
+                float oR = sR, oG = sG, oB = sB;
+                // 远帷幕（n=1）
+                float d = hem0[x] - uy;
+                if (d >= -0.08f) {
+                    final float ho = ht0[x];
+                    final float up = d > 0f ? d : 0f;
+                    final float v = ss(d, -0.08f, 1f / 0.092f)
+                            * (bd0[x] * ray0[x] + hk0[x] * ho) * vsc0[x];
+                    if (v > 0f) {
+                        final float kk = smoothstep(lo0[x], hi0[x], up);
+                        final float kc = 0.35f * ho;
+                        final float tr = aR + dabR * kk, tg = aG + dabG * kk, tb = aB + dabB * kk;
+                        float lr = (tr + (cR - tr) * kc) * v;
+                        float lg = (tg + (cG - tg) * kc) * v;
+                        float lb = (tb + (cB - tb) * kc) * v;
+                        if (lr > 1f) lr = 1f;
+                        if (lg > 1f) lg = 1f;
+                        if (lb > 1f) lb = 1f;
+                        // 原版 screen：永不越过白，已经亮处加得轻
+                        oR += lr - oR * lr;
+                        oG += lg - oG * lg;
+                        oB += lb - oB * lb;
+                    }
                 }
-            } else {
-                // 湖面：天空倒影，越近拉伸越大、越暗，涟漪扰动
-                final float depth = (uy - HORIZON) / (1f - HORIZON);
-                final float dim = 0.85f - 0.35f * depth;
-                for (int x = 0; x < w; x++) {
-                    final float sx = (x + 0.5f) * invW * aspect;
-                    final float wob = noise(sx * 16f, uy * 90f - t * 0.5f) - 0.5f;
-                    sky(sx + 0.01f * wob * depth,
-                            HORIZON - (uy - HORIZON) * 2.3f - 0.035f * wob * (0.3f + depth), t, skyC);
-                    float r = skyC[0] * dim + dr;
-                    float g = skyC[1] * dim + dg;
-                    float bl = skyC[2] * dim + db;
-                    // 光落在涟漪上
-                    final float rip = 0.05f * smoothstep(0.7f, 0.9f,
-                            noise(sx * 9f, uy * 160f + t * 0.4f)) * (1f - depth);
-                    r += ar * rip;
-                    g += ag * rip;
-                    bl += ab * rip;
-                    rowSet(out, row + x, r, g, bl);
+                // 近帷幕（n=0）
+                d = hem1[x] - uy;
+                if (d >= -0.08f) {
+                    final float ho = ht1[x];
+                    final float up = d > 0f ? d : 0f;
+                    final float v = ss(d, -0.08f, 1f / 0.092f)
+                            * (bd1[x] * ray1[x] + hk1[x] * ho) * vsc1[x];
+                    if (v > 0f) {
+                        final float kk = smoothstep(lo1[x], hi1[x], up);
+                        final float kc = 0.35f * ho;
+                        final float tr = aR + dabR * kk, tg = aG + dabG * kk, tb = aB + dabB * kk;
+                        float lr = (tr + (cR - tr) * kc) * v;
+                        float lg = (tg + (cG - tg) * kc) * v;
+                        float lb = (tb + (cB - tb) * kc) * v;
+                        if (lr > 1f) lr = 1f;
+                        if (lg > 1f) lg = 1f;
+                        if (lb > 1f) lb = 1f;
+                        oR += lr - oR * lr;
+                        oG += lg - oG * lg;
+                        oB += lb - oB * lb;
+                    }
                 }
+                // 山脊：地平线上一条噪声曲线，压到深处色 ×0.4
+                final float kh = ss(uy - hill[x], 0f, 200f);
+                oR += (hillR - oR) * kh;
+                oG += (hillG - oG) * kh;
+                oB += (hillB - oB) * kh;
+                final int so = srow + x * 3;
+                skyBuf[so] = oR;
+                skyBuf[so + 1] = oG;
+                skyBuf[so + 2] = oB;
+                out[row + x] = 0xFF000000 | (clampByte(oR * 255f) << 16)
+                        | (clampByte(oG * 255f) << 8) | clampByte(oB * 255f);
+            }
+            // 逐行递推纵向衰减（up 随 y 下降而变小，所以行间是等比放大，封顶 1）
+            for (int x = 0; x < w; x++) {
+                if ((bd0[x] *= br0[x]) > 1f) bd0[x] = 1f;
+                if ((bd1[x] *= br1[x]) > 1f) bd1[x] = 1f;
+                if ((ht0[x] *= hotRatio) > 1f) ht0[x] = 1f;
+                if ((ht1[x] *= hotRatio) > 1f) ht1[x] = 1f;
+            }
+        }
+
+        // ---- 湖面：天空倒影，越近拉伸越大、越暗，涟漪扰动 ----
+        for (int y = rowsSky; y < h; y++) {
+            final float uy = (y + 0.5f) * invH;
+            final float depth = (uy - HORIZON) / (1f - HORIZON);
+            final float dim = 0.85f - 0.35f * depth;
+            final int row = y * w;
+            for (int x = 0; x < w; x++) {
+                final float sx = (x + 0.5f) * invW * aspect;
+                final float wob = noise(sx * 16f, uy * 90f - t * 0.5f) - 0.5f;
+                final float sx2 = sx + 0.01f * wob * depth;
+                final float sy2 = HORIZON - (uy - HORIZON) * 2.3f - 0.035f * wob * (0.3f + depth);
+                // 天空缓存双线性采样
+                final float cxf = sx2 / aspect * w - 0.5f;
+                final float ryf = sy2 * h - 0.5f;
+                int x0 = (int) cxf;
+                if (x0 < 0) x0 = 0;
+                else if (x0 > w - 1) x0 = w - 1;
+                int y0 = (int) ryf;
+                if (y0 < 0) y0 = 0;
+                else if (y0 > rowsSky - 1) y0 = rowsSky - 1;
+                final int x1 = x0 + 1 < w ? x0 + 1 : x0;
+                final int y1 = y0 + 1 < rowsSky ? y0 + 1 : y0;
+                float fx = cxf - x0;
+                if (fx < 0f) fx = 0f;
+                else if (fx > 1f) fx = 1f;
+                float fy = ryf - y0;
+                if (fy < 0f) fy = 0f;
+                else if (fy > 1f) fy = 1f;
+                final int i00 = (y0 * w + x0) * 3, i10 = (y0 * w + x1) * 3;
+                final int i01 = (y1 * w + x0) * 3, i11 = (y1 * w + x1) * 3;
+                final float w00 = (1f - fx) * (1f - fy), w10 = fx * (1f - fy);
+                final float w01 = (1f - fx) * fy, w11 = fx * fy;
+                final float sr = skyBuf[i00] * w00 + skyBuf[i10] * w10
+                        + skyBuf[i01] * w01 + skyBuf[i11] * w11;
+                final float sg = skyBuf[i00 + 1] * w00 + skyBuf[i10 + 1] * w10
+                        + skyBuf[i01 + 1] * w01 + skyBuf[i11 + 1] * w11;
+                final float sb = skyBuf[i00 + 2] * w00 + skyBuf[i10 + 2] * w10
+                        + skyBuf[i01 + 2] * w01 + skyBuf[i11 + 2] * w11;
+                float r = sr * dim + addR;
+                float g = sg * dim + addG;
+                float bl = sb * dim + addB;
+                // 光落在涟漪上
+                final float rip = 0.05f * smoothstep(0.7f, 0.9f,
+                        noise(sx * 9f, uy * 160f + t * 0.4f)) * (1f - depth);
+                r += aR * rip;
+                g += aG * rip;
+                bl += aB * rip;
+                out[row + x] = 0xFF000000 | (clampByte(r * 255f) << 16)
+                        | (clampByte(g * 255f) << 8) | clampByte(bl * 255f);
             }
         }
     }
 
-    /** 0~255 分量裁进字节（注意不是基类的 byte255：那个接收 0~1 归一值） */
-    private static int clamp255(float v) {
-        int i = (int) (v + 0.5f);
-        return i < 0 ? 0 : (i > 255 ? 255 : i);
+    /** smoothstep，区间一端固定时用预先取好的倒数（等价于 (v-a)/(b-a)） */
+    private static float ss(float v, float a, float inv) {
+        if (v <= a) return 0f;
+        final float t = (v - a) * inv;
+        if (t >= 1f) return 1f;
+        return t * t * (3f - 2f * t);
     }
 
-    private static void rowSet(int[] out, int i, float r, float g, float b) {
-        out[i] = 0xFF000000 | (clamp255(r) << 16) | (clamp255(g) << 8) | clamp255(b);
+    private void ensureSkyBuf(int w, int rows) {
+        if (skyBuf != null && skyW == w && skyRows == rows) return;
+        skyBuf = new float[w * rows * 3];
+        skyW = w;
+        skyRows = rows;
     }
 
     // ===== 星层（原版 starsOverSource 的 aurora 参数，视口原始像素）=====

@@ -9,6 +9,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
 
+import com.jingxin.jingxinmusic.util.PerfProfile;
+
 /**
  * 动态背景基类：帧链、漂移缓入缓停、低音包络、切色淡出、宿主闸门与日夜状态。
  *
@@ -18,15 +20,16 @@ import android.view.View;
  * - onOverlay()：视口原始像素叠加层（浮尘 / 星层），小画布像素太粗画不了
  * - recomputeColors()：主色或日夜变化时重算色板
  *
- * 帧链与节奏严格同原版 internal/app/backdrop.go 的 backdropCache.step：
- * 30fps、speed += (to-speed)·min(1, 2.5dt)、漂移累计后 0.2s 上限保护；
+ * 帧链与节奏同原版 internal/app/backdrop.go 的 backdropCache.step：
+ * 30fps（低端机 20fps）、固定时基排帧、speed += (to-speed)·min(1, 2.5dt)；
  * 低音上行 0.45s、回落 1.4s 双时间常数包络（近似原版 level.step 的缓动）。
  */
 public abstract class BackdropViewBase extends View {
 
-    protected static final long FRAME_MS = 33;
-
     private static final long FADE_MS = 700;
+
+    /** 0~255 分量换算（乘法代替逐像素除法） */
+    protected static final float INV255 = 1f / 255f;
 
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -44,11 +47,14 @@ public abstract class BackdropViewBase extends View {
     protected float drift, speed, bass;
     protected boolean playing, hostResumed = true, animating;
 
-    private long lastNs, fadeStart = -1;
+    private long lastNs, nextNs, fadeStart = -1;
+    private final long frameNs;
 
     protected BackdropViewBase(Context context, SpectrumView spectrum) {
         super(context);
         this.spectrum = spectrum;
+        PerfProfile.init(context);
+        frameNs = PerfProfile.frameMs() * 1_000_000L;
     }
 
     /** 小画布分频：画布高 = 视口高 / div */
@@ -109,10 +115,12 @@ public abstract class BackdropViewBase extends View {
         }
     }
 
-    /** 帧闸门：前台，或乐酷悬浮态（Activity 后台但视图在可见覆盖窗里） */
+    /** 帧闸门：自身真可见（含祖先可见、已挂窗）＋ 前台或乐酷悬浮态。
+     *  四实例里同时只有一个真正上屏，其余（另一套皮肤、另一方向）必须停帧，
+     *  否则会在不可见的 Bitmap 上白算满一帧。 */
     private boolean frameGate() {
-        return hostResumed || com.jingxin.jingxinmusic.floatwindow.LecoFloatManager
-                .getInstance().isFloating();
+        return isShown() && (hostResumed || com.jingxin.jingxinmusic.floatwindow.LecoFloatManager
+                .getInstance().isFloating());
     }
 
     @Override
@@ -122,10 +130,34 @@ public abstract class BackdropViewBase extends View {
         if (visibility == VISIBLE && playing) startAnim();
     }
 
+    @Override
+    protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        // 可上屏才启帧；被藏起（换皮肤/换方向）立刻停
+        if (visibility == VISIBLE) {
+            if (playing) startAnim();
+        } else {
+            stopAnim();
+        }
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (playing) startAnim();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        stopAnim();
+    }
+
     private void startAnim() {
         if (animating || !playing || !frameGate()) return;
         animating = true;
         lastNs = 0;
+        nextNs = System.nanoTime();
         handler.post(frame);
     }
 
@@ -139,9 +171,9 @@ public abstract class BackdropViewBase extends View {
     private void onFrame() {
         if (!animating) return;
         long now = System.nanoTime();
-        float dt = lastNs == 0 ? 1f / 30 : (now - lastNs) / 1e9f;
+        float dt = lastNs == 0 ? frameNs / 1e9f : (now - lastNs) / 1e9f;
         lastNs = now;
-        if (dt > 0.2f) dt = 1f / 30;
+        if (dt > 0.2f) dt = frameNs / 1e9f;
         // 漂移缓入缓停
         float to = playing ? 1f : 0f;
         speed += (to - speed) * Math.min(1f, 2.5f * dt);
@@ -153,8 +185,16 @@ public abstract class BackdropViewBase extends View {
         bass += (raw - bass) * (1f - (float) Math.exp(-dt / tau));
         drawFrame();
         invalidate();
-        if (speed > 0f || bass > 0.002f) handler.postDelayed(frame, FRAME_MS);
-        else {
+        if (speed > 0f || bass > 0.002f) {
+            // 固定时基排帧：渲染耗时不再累加到间隔上（旧写法实际是 33ms + 渲染耗时，越慢越掉）
+            nextNs += frameNs;
+            long delay = (nextNs - System.nanoTime()) / 1_000_000L;
+            if (delay < 0) {
+                nextNs = System.nanoTime();
+                delay = 0;
+            }
+            handler.postDelayed(frame, delay);
+        } else {
             animating = false;
             lastNs = 0;
             bass = 0;
@@ -256,18 +296,40 @@ public abstract class BackdropViewBase extends View {
         return i < 0 ? 0 : (i > 255 ? 255 : i);
     }
 
+    /** 已经是 0~255 的分量裁进字节（省掉逐像素 ÷255） */
+    protected static int clampByte(float v255) {
+        int i = (int) (v255 + 0.5f);
+        return i < 0 ? 0 : (i > 255 ? 255 : i);
+    }
+
     // ===== 噪声（原版 hash / noise / fbm）=====
 
+    /** 噪声格点查表：256×256 预生成（原式每个格点现算两三次乘法）。
+     *  坐标范围远小于 256（烟雾最大 ~65、极光最大 ~240），不会出现可见重复。 */
+    private static final float[] HASH = new float[256 * 256];
+
+    static {
+        for (int y = 0; y < 256; y++) {
+            for (int x = 0; x < 256; x++) {
+                int h = x * 374761393 + y * 668265263;
+                h ^= h >>> 13;
+                h *= 1274126177;
+                h ^= h >>> 16;
+                HASH[(y << 8) | x] = (h & 0x7fffffff) / 2147483648f;
+            }
+        }
+    }
+
     protected static float hash(int x, int y) {
-        int h = x * 374761393 + y * 668265263;
-        h ^= h >>> 13;
-        h *= 1274126177;
-        h ^= h >>> 16;
-        return (h & 0x7fffffff) / 2147483648f;
+        return HASH[((y & 255) << 8) | (x & 255)];
     }
 
     protected static float noise(float x, float y) {
-        int xi = (int) Math.floor(x), yi = (int) Math.floor(y);
+        // 快地板：坐标均非负，截断＋负数回退等价于 Math.floor，省掉每像素一次库调用
+        int xi = (int) x;
+        if (x < 0f && x != xi) xi--;
+        int yi = (int) y;
+        if (y < 0f && y != yi) yi--;
         float fx = x - xi, fy = y - yi;
         float u = fx * fx * (3 - 2 * fx), v = fy * fy * (3 - 2 * fy);
         float a = hash(xi, yi), b2 = hash(xi + 1, yi), c = hash(xi, yi + 1), d = hash(xi + 1, yi + 1);
