@@ -26,6 +26,7 @@ public class ImmersiveOverlayView extends View {
     private Paint paintTop;        // 顶部遮罩
     private Paint paintTransition; // 过渡区
     private Paint paintDominant;   // 主色调填充
+    private Paint paintFade;       // 动态背景模式的底色褪去段（独立画笔，避免着色器串到实底绘制）
 
     // 封面主色调（从封面提取）
     private int dominantColor = ThemeColors.DOMINANT_DEFAULT;
@@ -41,6 +42,10 @@ public class ImmersiveOverlayView extends View {
 
     // 是否光晕模式：遮罩色用光晕底色（白天白/夜间深），不用封面主色
     private boolean auroraMode = false;
+
+    // 是否动态背景模式（竖屏沉浸 + 烟雾/极光/星空/月夜/深海）：
+    // 只画封面上下缘的过渡，43% 以下不留实底，让底层动态背景透出
+    private boolean backdropMode = false;
 
     public ImmersiveOverlayView(Context context) {
         super(context);
@@ -61,6 +66,7 @@ public class ImmersiveOverlayView extends View {
         paintTop = new Paint(Paint.ANTI_ALIAS_FLAG);
         paintTransition = new Paint(Paint.ANTI_ALIAS_FLAG);
         paintDominant = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paintFade = new Paint(Paint.ANTI_ALIAS_FLAG);
 
         setNightMode(true);
     }
@@ -96,6 +102,13 @@ public class ImmersiveOverlayView extends View {
         }
     }
 
+    public void setBackdropMode(boolean backdrop) {
+        if (this.backdropMode != backdrop) {
+            this.backdropMode = backdrop;
+            invalidate();
+        }
+    }
+
     /**
      * 实际绘制遮罩色：光晕模式用光晕底色（白天白/夜间深），否则用封面主色
      */
@@ -125,6 +138,8 @@ public class ImmersiveOverlayView extends View {
 
         if (landscapeMode) {
             drawLandscapeGradient(canvas, w, h);
+        } else if (backdropMode) {
+            drawBackdropFade(canvas, w, h);
         } else if (fullScreenMode) {
             drawFullScreenGradient(canvas, w, h);
         } else {
@@ -187,6 +202,31 @@ public class ImmersiveOverlayView extends View {
         paintDominant.setColor(overlayColor);
         paintDominant.setStyle(Paint.Style.FILL);
         canvas.drawRect(0, transEnd, w, h, paintDominant);
+    }
+
+    /**
+     * 动态背景模式（竖屏沉浸 + 动态皮肤）：封面仍是顶部 43%，其下让底层动态背景接管。
+     * 0~15% 顶部压色渐隐（状态栏可读）→ 33%~43% 封面下缘融入底色（与常规一致）→
+     * 43%~62% 底色褪去，露出动态背景；43% 分界处两段同色，无硬边。
+     */
+    private void drawBackdropFade(Canvas canvas, int w, int h) {
+        int overlayColor = getEffectiveOverlayColor();
+        int clear = 0x00000000;
+        int topEnd = (int) (h * 0.15f);
+        paintTop.setShader(new LinearGradient(0, 0, 0, topEnd,
+                overlayColor, clear, Shader.TileMode.CLAMP));
+        canvas.drawRect(0, 0, w, topEnd, paintTop);
+
+        int transStart = (int) (h * 0.33f);
+        int transEnd = (int) (h * 0.43f);
+        paintTransition.setShader(new LinearGradient(0, transStart, 0, transEnd,
+                clear, overlayColor, Shader.TileMode.CLAMP));
+        canvas.drawRect(0, transStart, w, transEnd, paintTransition);
+
+        int fadeEnd = (int) (h * 0.62f);
+        paintFade.setShader(new LinearGradient(0, transEnd, 0, fadeEnd,
+                overlayColor, clear, Shader.TileMode.CLAMP));
+        canvas.drawRect(0, transEnd, w, fadeEnd, paintFade);
     }
 
     private void drawFullScreenGradient(Canvas canvas, int w, int h) {

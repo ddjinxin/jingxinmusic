@@ -499,10 +499,15 @@ public class MainFragment extends BaseFloatFragment {
         // 关闭按钮
         btnClose = view.findViewById(R.id.close_button);
         btnClose.setOnClickListener(v -> {
-            // System.exit(0) 硬杀会截断 apply 异步写盘，退出前经 binder 同步 commit
-            // 当前歌/索引/队列模式/进度，否则 last_played 残留上一次落盘的旧歌
+            // System.exit(0) 硬杀会截断 apply 异步写盘，退出前同步 commit：
+            // ① 当前歌/索引/队列模式/进度（否则 last_played 残留旧歌）
+            // ② 设置类偏好（背景皮肤/封面风格等写的是 apply，安卓8.1 慢机上队列
+            //    还没落盘就被硬杀 → 重启后回到旧值，安卓13 机器基本不会遇到）
             try {
                 if (bound && playerBinder != null) playerBinder.saveNowSync();
+            } catch (Exception ignored) {}
+            try {
+                SettingsFragment.flushPending(ctx);
             } catch (Exception ignored) {}
             ctx.stopService(new Intent(ctx, MusicPlayerService.class));
             requireActivity().finishAffinity();

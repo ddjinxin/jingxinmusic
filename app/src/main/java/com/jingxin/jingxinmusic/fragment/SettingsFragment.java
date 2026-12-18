@@ -66,6 +66,7 @@ public class SettingsFragment extends BaseFloatFragment {
     public static final int BG_SKIN_POLAR = 3;
     public static final int BG_SKIN_STAR = 4;
     public static final int BG_SKIN_MOON = 5;
+    public static final int BG_SKIN_DEEP = 6;
 
     // 歌词高亮颜色 preferences 存在 "theme" SharedPreferences 中
     public static final String KEY_DAY_LYRIC_COLOR = "day_lyric_color";
@@ -108,7 +109,7 @@ public class SettingsFragment extends BaseFloatFragment {
     private TextView btnTitleSizeLandMinus, btnTitleSizeLandPlus, btnTitleSizePortraitMinus, btnTitleSizePortraitPlus;
     private android.widget.Spinner spinnerAutoHideControls;
     private TextView tvAutoHideControlsTitle, tvAutoHideControlsDesc;
-    private TextView[] bgSkinTabs = new TextView[6];
+    private TextView[] bgSkinTabs = new TextView[7];
     private int currentBgSkinIndex = 0;
 
     // 歌词动效壁纸
@@ -176,6 +177,14 @@ public class SettingsFragment extends BaseFloatFragment {
     public static int getBgSkin(Context context) {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getInt(KEY_BG_SKIN, BG_SKIN_AURORA);
+    }
+
+    /** 退出前同步落盘：设置页的写入都走 apply 异步队列，主页「关闭」是 System.exit(0) 硬杀，
+     *  安卓8.1 等慢机上队列未完成就杀进程 → 背景皮肤/封面风格等回到旧值（安卓13 上不易复现）。
+     *  空提交同样会同步写出当前内存快照，因此能把挂起的 apply 一并刷盘。 */
+    public static void flushPending(Context context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().commit();
+        context.getSharedPreferences("theme", Context.MODE_PRIVATE).edit().commit();
     }
 
     /** 读取启动直达播放开关状态（默认开启）；直达歌词动效开启时本项视为关闭（互斥） */
@@ -344,6 +353,7 @@ public class SettingsFragment extends BaseFloatFragment {
         bgSkinTabs[3] = view.findViewById(R.id.bg_skin_tab_3);
         bgSkinTabs[4] = view.findViewById(R.id.bg_skin_tab_4);
         bgSkinTabs[5] = view.findViewById(R.id.bg_skin_tab_5);
+        bgSkinTabs[6] = view.findViewById(R.id.bg_skin_tab_6);
         // 歌词动效壁纸控件
         wallpaperModeTabs[0] = view.findViewById(R.id.effect_wallpaper_tab_default);
         wallpaperModeTabs[1] = view.findViewById(R.id.effect_wallpaper_tab_wallpaper);
@@ -674,15 +684,16 @@ public class SettingsFragment extends BaseFloatFragment {
         currentBgSkinIndex = getBgSkin(requireContext());
         updateBgSkinTabColors();
 
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 7; i++) {
             final int index = i;
             bgSkinTabs[i].setOnClickListener(v -> {
                 if (index == currentBgSkinIndex) return;
                 SharedPreferences prefs = requireContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-                prefs.edit().putInt(KEY_BG_SKIN, index).apply();
+                // 同步 commit：apply 是异步队列，慢机上被「关闭」的 System.exit 截断会丢设置
+                prefs.edit().putInt(KEY_BG_SKIN, index).commit();
                 currentBgSkinIndex = index;
                 updateBgSkinTabColors();
-                String[] names = {"默认", "双色", "烟雾", "极光", "星空", "月夜"};
+                String[] names = {"默认", "双色", "烟雾", "极光", "星空", "月夜", "深海"};
                 Toast.makeText(requireContext(), names[index], Toast.LENGTH_SHORT).show();
             });
         }
@@ -693,7 +704,7 @@ public class SettingsFragment extends BaseFloatFragment {
         int activeColor = isNightMode ? ThemeColors.nightTabActive() : ThemeColors.dayTabActive();
         int inactiveColor = secondaryColor();
 
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 7; i++) {
             boolean selected = (i == currentBgSkinIndex);
             bgSkinTabs[i].setTextColor(selected ? activeColor : inactiveColor);
             bgSkinTabs[i].setTypeface(null, selected ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);

@@ -26,6 +26,7 @@ import com.jingxin.jingxinmusic.view.FogBackdropView;
 import com.jingxin.jingxinmusic.view.PolarBackdropView;
 import com.jingxin.jingxinmusic.view.StarBackdropView;
 import com.jingxin.jingxinmusic.view.MoonBackdropView;
+import com.jingxin.jingxinmusic.view.DeepBackdropView;
 import com.jingxin.jingxinmusic.view.CircleCoverReflectionView;
 import com.jingxin.jingxinmusic.view.ControlBar;
 import com.jingxin.jingxinmusic.view.LyricView;
@@ -136,6 +137,7 @@ public class StandardPageBase extends StagePage {
     private PolarBackdropView polar, polarL;
     private StarBackdropView star, starL;
     private MoonBackdropView moon, moonL;
+    private DeepBackdropView deep, deepL;
     private View darkMaskL, hideTouchLayerL;
     protected FrameLayout coverCol;
     protected RotatingCoverView coverL;
@@ -204,7 +206,7 @@ public class StandardPageBase extends StagePage {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         bindPortrait(inflater.getContext());
         bindLandscape(inflater.getContext());
-        // 烟雾/极光/星空/月夜背景：代码动态挂到双 root 底层（index 0 最底，不动 XML）
+        // 烟雾/极光/星空/月夜/深海背景：代码动态挂到双 root 底层（index 0 最底，不动 XML）
         fog = new FogBackdropView(portraitRoot.getContext(), h.spectrumView);
         fogL = new FogBackdropView(landscapeRoot.getContext(), h.spectrumView);
         polar = new PolarBackdropView(portraitRoot.getContext(), h.spectrumView);
@@ -213,8 +215,10 @@ public class StandardPageBase extends StagePage {
         starL = new StarBackdropView(landscapeRoot.getContext(), h.spectrumView);
         moon = new MoonBackdropView(portraitRoot.getContext(), h.spectrumView);
         moonL = new MoonBackdropView(landscapeRoot.getContext(), h.spectrumView);
+        deep = new DeepBackdropView(portraitRoot.getContext(), h.spectrumView);
+        deepL = new DeepBackdropView(landscapeRoot.getContext(), h.spectrumView);
         for (BackdropViewBase v : backdrops()) {
-            boolean portrait = v == fog || v == polar || v == star || v == moon;
+            boolean portrait = v == fog || v == polar || v == star || v == moon || v == deep;
             ((ViewGroup) (portrait ? portraitRoot : landscapeRoot)).addView(v, 0,
                     new FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -704,9 +708,9 @@ public class StandardPageBase extends StagePage {
         }
     }
 
-    /** 动态背景八实例：竖/横 × 烟雾/极光/星空/月夜 */
+    /** 动态背景十实例：竖/横 × 烟雾/极光/星空/月夜/深海 */
     private BackdropViewBase[] backdrops() {
-        return new BackdropViewBase[]{fog, fogL, polar, polarL, star, starL, moon, moonL};
+        return new BackdropViewBase[]{fog, fogL, polar, polarL, star, starL, moon, moonL, deep, deepL};
     }
 
     /** 藏起全部动态背景 */
@@ -714,15 +718,16 @@ public class StandardPageBase extends StagePage {
         for (BackdropViewBase v : backdrops()) v.setVisibility(View.GONE);
     }
 
-    /** 皮肤模式对应的渲染器类型（烟雾=2 / 极光=3 / 星空=4 / 月夜=5），供 showBackdrop 分发 */
+    /** 皮肤模式对应的渲染器类型（烟雾=2 / 极光=3 / 星空=4 / 月夜=5 / 深海=6），供 showBackdrop 分发 */
     private static int backdropModeOf(BackdropViewBase v) {
         if (v instanceof PolarBackdropView) return 3;
         if (v instanceof StarBackdropView) return 4;
         if (v instanceof MoonBackdropView) return 5;
+        if (v instanceof DeepBackdropView) return 6;
         return 2;
     }
 
-    /** 高亮皮肤（烟雾=2 / 极光=3 / 星空=4 / 月夜=5）的渲染器上屏并同步状态，其余藏起 */
+    /** 高亮皮肤（烟雾=2 / 极光=3 / 星空=4 / 月夜=5 / 深海=6）的渲染器上屏并同步状态，其余藏起 */
     private void showBackdrop() {
         for (BackdropViewBase v : backdrops()) {
             v.setVisibility(backdropModeOf(v) == bgSkinMode ? View.VISIBLE : View.GONE);

@@ -20,6 +20,7 @@ import com.jingxin.jingxinmusic.view.FogBackdropView;
 import com.jingxin.jingxinmusic.view.PolarBackdropView;
 import com.jingxin.jingxinmusic.view.StarBackdropView;
 import com.jingxin.jingxinmusic.view.MoonBackdropView;
+import com.jingxin.jingxinmusic.view.DeepBackdropView;
 import com.jingxin.jingxinmusic.view.ControlBar;
 import com.jingxin.jingxinmusic.view.ImmersiveOverlayView;
 import com.jingxin.jingxinmusic.view.LandscapeGradientOverlay;
@@ -59,6 +60,7 @@ public class ImmersivePageV2 extends StagePage {
     private PolarBackdropView polar;
     private StarBackdropView star;
     private MoonBackdropView moon;
+    private DeepBackdropView deep;
     private SongTitleBar title;
     private LyricView lyric;
     private SpectrumView spectrum;
@@ -72,6 +74,7 @@ public class ImmersivePageV2 extends StagePage {
     private PolarBackdropView polarL;
     private StarBackdropView starL;
     private MoonBackdropView moonL;
+    private DeepBackdropView deepL;
     private ImmersiveOverlayView maskL;     // 横屏遮罩：左侧65%主色实底承担背景
     private LandscapeGradientOverlay gradientL;
     private View darkL, hideTouchL, infoFlowL;
@@ -166,7 +169,7 @@ public class ImmersivePageV2 extends StagePage {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         bindPortrait(inflater.getContext());
         bindLandscape(inflater.getContext());
-        // 烟雾/极光/星空/月夜背景：代码动态挂到双 root 底层（index 0 最底，不动 XML）
+        // 烟雾/极光/星空/月夜/深海背景：代码动态挂到双 root 底层（index 0 最底，不动 XML）
         fog = new FogBackdropView(portraitRoot.getContext(), h.spectrumView);
         fogL = new FogBackdropView(landscapeRoot.getContext(), h.spectrumView);
         polar = new PolarBackdropView(portraitRoot.getContext(), h.spectrumView);
@@ -175,8 +178,10 @@ public class ImmersivePageV2 extends StagePage {
         starL = new StarBackdropView(landscapeRoot.getContext(), h.spectrumView);
         moon = new MoonBackdropView(portraitRoot.getContext(), h.spectrumView);
         moonL = new MoonBackdropView(landscapeRoot.getContext(), h.spectrumView);
+        deep = new DeepBackdropView(portraitRoot.getContext(), h.spectrumView);
+        deepL = new DeepBackdropView(landscapeRoot.getContext(), h.spectrumView);
         for (BackdropViewBase v : backdrops()) {
-            boolean portrait = v == fog || v == polar || v == star || v == moon;
+            boolean portrait = v == fog || v == polar || v == star || v == moon || v == deep;
             ((ViewGroup) (portrait ? portraitRoot : landscapeRoot)).addView(v, 0,
                     new FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -512,9 +517,9 @@ public class ImmersivePageV2 extends StagePage {
 
     // ===== 遮罩/渐变体系（非光晕=主色；光晕=光晕底色）=====
 
-    /** 动态背景八实例：竖/横 × 烟雾/极光/星空/月夜 */
+    /** 动态背景十实例：竖/横 × 烟雾/极光/星空/月夜/深海 */
     private BackdropViewBase[] backdrops() {
-        return new BackdropViewBase[]{fog, fogL, polar, polarL, star, starL, moon, moonL};
+        return new BackdropViewBase[]{fog, fogL, polar, polarL, star, starL, moon, moonL, deep, deepL};
     }
 
     /** 藏起全部动态背景 */
@@ -522,15 +527,16 @@ public class ImmersivePageV2 extends StagePage {
         for (BackdropViewBase v : backdrops()) v.setVisibility(View.GONE);
     }
 
-    /** 皮肤模式对应的渲染器类型（烟雾=2 / 极光=3 / 星空=4 / 月夜=5），供 showBackdrop 分发 */
+    /** 皮肤模式对应的渲染器类型（烟雾=2 / 极光=3 / 星空=4 / 月夜=5 / 深海=6），供 showBackdrop 分发 */
     private static int backdropModeOf(BackdropViewBase v) {
         if (v instanceof PolarBackdropView) return 3;
         if (v instanceof StarBackdropView) return 4;
         if (v instanceof MoonBackdropView) return 5;
+        if (v instanceof DeepBackdropView) return 6;
         return 2;
     }
 
-    /** 高亮皮肤（烟雾=2 / 极光=3 / 星空=4 / 月夜=5）的渲染器上屏并同步状态，其余藏起 */
+    /** 高亮皮肤（烟雾=2 / 极光=3 / 星空=4 / 月夜=5 / 深海=6）的渲染器上屏并同步状态，其余藏起 */
     private void showBackdrop() {
         for (BackdropViewBase v : backdrops()) {
             v.setVisibility(backdropModeOf(v) == bgSkinMode ? View.VISIBLE : View.GONE);
@@ -541,13 +547,14 @@ public class ImmersivePageV2 extends StagePage {
         }
     }
 
-    /** 当前动态背景的深处色（页面底色/渐变带/侧栏同源）：极光走 Polar，星空走 Star，月夜走 Moon，烟雾走 Fog */
+    /** 当前动态背景的深处色（页面底色/渐变带/侧栏同源）：极光走 Polar，星空走 Star，月夜走 Moon，深海走 Deep，烟雾走 Fog */
     private int backdropDeep(int fallback) {
         int dominant = com.jingxin.jingxinmusic.util.ThemeColors.getDominantColor();
         if (coverColorsTop == 0) return fallback;
         if (bgSkinMode == 3) return PolarBackdropView.deepOf(dominant, night);
         if (bgSkinMode == 4) return StarBackdropView.deepOf(dominant, night);
         if (bgSkinMode == 5) return MoonBackdropView.deepOf(dominant, night);
+        if (bgSkinMode == 6) return DeepBackdropView.deepOf(dominant, night);
         return FogBackdropView.deepOf(dominant, night);
     }
 
@@ -614,14 +621,23 @@ public class ImmersivePageV2 extends StagePage {
             }
             // 遮罩（镜像旧分支差异）：横屏 GONE（动态背景作氛围）；竖屏 VISIBLE auroraMode
             // （画光晕底色的 0~43% 渐变 + 43% 以下实底——这是竖屏封面上下渐隐的来源）
+            // 烟雾/极光/星空/月夜/深海：竖屏改 backdropMode——只留封面上下缘过渡，
+            // 43% 以下不留实底，让底层的动态背景透出（封面在其上方，信息流再在其上）
             maskL.setVisibility(View.GONE);
-            mask.setAuroraMode(true);
             mask.setNightMode(night);
             mask.setLandscapeMode(false);
             mask.setFullScreenMode(false);
-            mask.setDominantColor(dominantColor != 0 ? dominantColor : coverColorsTop);
             mask.setVisibility(View.VISIBLE);
             coverTop.setVisibility(View.VISIBLE);
+            if (bgSkinMode >= 2) {
+                mask.setBackdropMode(true);
+                mask.setAuroraMode(false);
+                mask.setDominantColor(backdropDeep(night ? AuroraGradientView.BG_NIGHT : AuroraGradientView.BG_DAY));
+            } else {
+                mask.setBackdropMode(false);
+                mask.setAuroraMode(true);
+                mask.setDominantColor(dominantColor != 0 ? dominantColor : coverColorsTop);
+            }
         } else {
             // 默认皮肤：根底还原黑（避免光晕底色残留）
             portraitRoot.setBackgroundColor(android.graphics.Color.BLACK);
@@ -631,6 +647,7 @@ public class ImmersivePageV2 extends StagePage {
             aurora.setVisibility(View.GONE);
             auroraL.setVisibility(View.GONE);
             hideBackdrops();
+            mask.setBackdropMode(false);
             mask.setAuroraMode(false);
             mask.setNightMode(night);
             mask.setLandscapeMode(false);
@@ -996,7 +1013,7 @@ public class ImmersivePageV2 extends StagePage {
         bgHostResumed = resumed;
         if (aurora != null) aurora.setHostResumed(resumed);
         if (auroraL != null) auroraL.setHostResumed(resumed);
-        if (fog != null) fog.setHostResumed(resumed);
-        if (fogL != null) fogL.setHostResumed(resumed);
+        // 五种动态背景全部跟着宿主闸门（此前只传了烟雾，其余皮肤退后台仍在空算）
+        if (installed) for (BackdropViewBase v : backdrops()) v.setHostResumed(resumed);
     }
 }

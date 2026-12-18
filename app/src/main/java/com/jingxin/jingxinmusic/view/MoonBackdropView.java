@@ -45,6 +45,8 @@ public class MoonBackdropView extends BackdropViewBase {
     private static final int DROPS = 8;
     /** 节拍检测参数（原版 beatGap/beatLull/beatMemory） */
     private static final float BEAT_GAP = 0.28f, BEAT_LULL = 2.4f, BEAT_MEM = 1.2f;
+    /** 胶片颗粒强度（原版 grain：(hash-0.5)·0.008，约 ±2 个色阶） */
+    private static final float GRAIN = 0.008f;
 
     /** 星层：密度 1.0、无流星、地平线 0.27（略高于水线 0.32，雾带内无星） */
     private final StarField stars = new StarField(1f, 0.15f, false);
@@ -80,8 +82,11 @@ public class MoonBackdropView extends BackdropViewBase {
 
     // ===== 扩展天空缓存（水面倒影双线性采样；up 0→~1.13）=====
 
-    /** 近段行距 0.012（雾/山脊细节），远段 0.03 */
-    private static final int ROWS_A = 20, ROWS_B = 30, ROWS = ROWS_A + ROWS_B;
+    /** 近段跨度（雾/山脊细节区）：0.24；行距高端 0.008、低端 0.012，远段 0.03 */
+    private static final float NEAR_SPAN = 0.24f, FAR_STEP = 0.03f;
+    private static final int ROWS_B = 30;
+    private final float nearStep;
+    private final int rowsA, rows;
     private float[] skyBuf;
     private int skyW;
 
@@ -131,6 +136,10 @@ public class MoonBackdropView extends BackdropViewBase {
 
     public MoonBackdropView(Context context, SpectrumView spectrum) {
         super(context, spectrum);
+        // 近段行距：高端 0.008（山脊/云倒影更锐），低端车机保持 0.012 控成本
+        nearStep = PerfProfile.lowEnd() ? 0.012f : 0.008f;
+        rowsA = Math.round(NEAR_SPAN / nearStep);
+        rows = rowsA + ROWS_B;
         recomputeColors();
     }
 
@@ -219,7 +228,8 @@ public class MoonBackdropView extends BackdropViewBase {
         float dt = lastT == 0f ? 1f / 30f : t - lastT;
         lastT = t;
         if (dt < 0f || dt > 0.2f) dt = 1f / 30f;
-        float low = playing && spectrum != null ? spectrum.getBassLevel() : 0f;
+        // 原始低音（引擎前段 bin 均值，无柱高映射/平滑），对齐原版 lv[:6] 直通
+        float low = playing && spectrum != null ? spectrum.getRawLowLevel() : 0f;
         if (low > 1f) low = 1f;
         float leap = Math.max(low - Math.min(bWas, bWas2), 0f);
         bWas2 = bWas;
@@ -397,14 +407,14 @@ public class MoonBackdropView extends BackdropViewBase {
     private void buildSkyCache(int w, float aspect, float t, float bassK, float mx) {
         if (skyW != w || skyBuf == null) {
             skyW = w;
-            skyBuf = new float[w * ROWS * 3];
+            skyBuf = new float[w * rows * 3];
         }
         final float[] rgb = new float[4];
         final float invW = 1f / w;
-        for (int j = 0; j < ROWS; j++) {
-            final float up = j < ROWS_A
-                    ? (j + 0.5f) * 0.012f
-                    : 0.24f + (j - ROWS_A + 0.5f) * 0.03f;
+        for (int j = 0; j < rows; j++) {
+            final float up = j < rowsA
+                    ? (j + 0.5f) * nearStep
+                    : NEAR_SPAN + (j - rowsA + 0.5f) * FAR_STEP;
             final float baseK = 0.42f + (float) Math.exp(-up * 3.4f);
             final int base = j * w * 3;
             for (int i = 0; i < w; i++) {
@@ -419,12 +429,12 @@ public class MoonBackdropView extends BackdropViewBase {
     }
 
     /** up → 缓存行坐标（双线性用） */
-    private static float upToRow(float up) {
-        float rf = up < 0.24f
-                ? up / 0.012f - 0.5f
-                : ROWS_A + (up - 0.24f) / 0.03f - 0.5f;
+    private float upToRow(float up) {
+        float rf = up < NEAR_SPAN
+                ? up / nearStep - 0.5f
+                : rowsA + (up - NEAR_SPAN) / FAR_STEP - 0.5f;
         if (rf < 0f) rf = 0f;
-        else if (rf > ROWS - 1) rf = ROWS - 1;
+        else if (rf > rows - 1) rf = rows - 1;
         return rf;
     }
 
@@ -508,10 +518,12 @@ public class MoonBackdropView extends BackdropViewBase {
                     b += (tb - b) * kd;
                 }
                 final float glow = glowLut[base + x];
+                // 胶片颗粒（原版 grain(pos)）：扰暗部渐变，防色带
+                final float gr = (hash(x + 71, y + 33) - 0.5f) * GRAIN;
                 out[base + x] = 0xFF000000
-                        | (clampByte(r * glow * 255f) << 16)
-                        | (clampByte(g * glow * 255f) << 8)
-                        | clampByte(b * glow * 255f);
+                        | (clampByte((r * glow + gr) * 255f) << 16)
+                        | (clampByte((g * glow + gr) * 255f) << 8)
+                        | clampByte((b * glow + gr) * 255f);
             }
         }
 
@@ -612,7 +624,7 @@ public class MoonBackdropView extends BackdropViewBase {
                 final float ryf = upToRow(upr);
                 int x0 = (int) cxf;
                 int y0 = (int) ryf;
-                if (y0 > ROWS - 2) y0 = ROWS - 2;
+                if (y0 > rows - 2) y0 = rows - 2;
                 if (y0 < 0) y0 = 0;
                 float fx = cxf - x0;
                 if (fx < 0f) fx = 0f;
@@ -677,10 +689,12 @@ public class MoonBackdropView extends BackdropViewBase {
                     b += cB * 0.45f * splash;
                 }
                 final float glow = glowLut[base + x];
+                // 胶片颗粒（原版 grain(pos)）：扰暗部渐变，防色带
+                final float gr = (hash(x + 71, y + 33) - 0.5f) * GRAIN;
                 out[base + x] = 0xFF000000
-                        | (clampByte(r * glow * 255f) << 16)
-                        | (clampByte(g * glow * 255f) << 8)
-                        | clampByte(b * glow * 255f);
+                        | (clampByte((r * glow + gr) * 255f) << 16)
+                        | (clampByte((g * glow + gr) * 255f) << 8)
+                        | clampByte((b * glow + gr) * 255f);
             }
         }
     }

@@ -139,6 +139,8 @@ public class SpectrumView extends View {
     private float[] targetBarHeights;
     // 竖条倒数归一化复用缓冲（替代 updateDTFMagnitudes 里每帧 new float[]）
     private float[] barOffsetData;
+    /** 原始低频能量（0~1）：前 6 个 bin 幅值均值 / 当帧峰值，无样式映射、无平滑 */
+    private float rawLowLevel;
     
     
     // 峰值指示器
@@ -1871,17 +1873,33 @@ public class SpectrumView extends View {
     }
 
     /**
-     * 低频段均值（0~1，按当帧峰值归一）——供动态背景 bass 驱动；无数据返回 0
+     * 低频能量（0~1）——供动态背景 bass 与月夜节拍水滴驱动
+     *
+     * 取频谱引擎原始相邻 bin 幅值：前 6 个 bin 的均值 / 当帧峰值。
+     * 不走柱高的倒数非线性放大、高斯平滑与重力衰减，也不依赖当前频谱样式
+     * （原版 Cloudy 的 bass 即低频段均值直通；旧实现读柱高，渐变柱状样式下
+     * 柱高数组不更新，bass 恒为 1 或 0，雾/极光/月夜的低音反应整体失效）。
      */
     public float getBassLevel() {
-        if (targetBarHeights == null || currentCount <= 0) return 0f;
-        float max = 0f;
-        for (float v : targetBarHeights) if (v > max) max = v;
-        if (max <= 0f) return 0f;
-        int n = Math.min(6, currentCount);
-        float s = 0f;
-        for (int i = 0; i < n; i++) s += targetBarHeights[i];
-        return (s / n) / max;
+        return rawLowLevel;
+    }
+
+    /** 原始低频能量（同 getBassLevel，语义化别名：节拍检测用未平滑值） */
+    public float getRawLowLevel() {
+        return rawLowLevel;
+    }
+
+    /** 计算原始低频能量：前 6 个 bin 均值 / 当帧峰值（对齐 Cloudy 的 lv[:6] 均值） */
+    private void updateRawLowLevel(float[] magnitudes, float maxMag) {
+        // 引擎 bin 宽 = 8000/捕获点数（通常 7.8Hz）：取 1~12 号 bin ≈ 8~100Hz，
+        // 即底鼓/贝斯的能量带（bin 0 是跳过 DC 后的第一格，7.8Hz 附近噪声大不用）
+        final int to = Math.min(13, magnitudes.length);
+        int n = to - 1;
+        if (n <= 0) { rawLowLevel = 0f; return; }
+        float sum = 0f;
+        for (int i = 1; i < to; i++) sum += magnitudes[i];
+        float v = (sum / n) / Math.max(maxMag, 1f);
+        rawLowLevel = v < 0f ? 0f : (v > 1f ? 1f : v);
     }
 
     /**
@@ -1929,6 +1947,7 @@ public class SpectrumView extends View {
      */
     public void updateDTFMagnitudes(float[] magnitudes, float maxMag) {
         if (magnitudes == null || magnitudes.length == 0) return;
+        updateRawLowLevel(magnitudes, maxMag);
         
         if (currentStyle == STYLE_BAR) {
             // ========= 非线性倒数归一化 =========

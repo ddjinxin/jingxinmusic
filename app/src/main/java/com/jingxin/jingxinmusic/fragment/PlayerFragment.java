@@ -111,12 +111,13 @@ public class PlayerFragment extends BaseFloatFragment {
     private final com.jingxin.jingxinmusic.player.PlayerStateHub stateHub =
             com.jingxin.jingxinmusic.player.PlayerStateHub.get();
 
-    /** 烟雾/极光/星空/月夜背景下的五风格页（经典/沉浸/唱机/轮播/画廊）固定夜间渲染 */
+    /** 烟雾/极光/星空/月夜/深海背景下的五风格页（经典/沉浸/唱机/轮播/画廊）固定夜间渲染 */
     private boolean forcedNightBySkin() {
         if (bgSkinMode != SettingsFragment.BG_SKIN_FOG
                 && bgSkinMode != SettingsFragment.BG_SKIN_POLAR
                 && bgSkinMode != SettingsFragment.BG_SKIN_STAR
-                && bgSkinMode != SettingsFragment.BG_SKIN_MOON) return false;
+                && bgSkinMode != SettingsFragment.BG_SKIN_MOON
+                && bgSkinMode != SettingsFragment.BG_SKIN_DEEP) return false;
         int style = effectiveCoverStyle();
         return style == COVER_STYLE_CLASSIC_V2 || style == COVER_STYLE_IMMERSIVE_V2
                 || style == COVER_STYLE_RECORD_V2 || style == COVER_STYLE_CAROUSEL_V2
