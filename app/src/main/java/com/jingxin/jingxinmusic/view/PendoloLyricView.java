@@ -5,8 +5,8 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Shader;
+import android.os.SystemClock;
 import android.util.AttributeSet;
-import android.view.Choreographer;
 import android.view.View;
 
 import com.jingxin.jingxinmusic.util.KrcParser;
@@ -66,6 +66,16 @@ public class PendoloLyricView extends View {
     private int colorAccent = Color.rgb(0x6E, 0xE8, 0xD8);
     private int positionMs;
 
+    // ===== 进度锚点（200ms 节拍之间按单调时钟外推：扫字前锋才是帧级连续） =====
+    private static final float SMOOTH_MAX_MS = 260f;
+    private static final float STALE_MS = 350f;
+    private long posAnchorMs;
+    private long posAnchorAtUptime;
+    private boolean advancing;
+    private long holdMs;
+    private long renderMs;
+    private long lastStepAt = -1L;
+
     // 副歌标记（重复行≥2 次近似 isChorus；KRC 无副歌元数据）
     private boolean[] chorusFlags = new boolean[0];
     // 副歌呈现动画：normal 档 haloOpacity 0.34 / 时长 0.42s（folia resolvePendoloChorusPresentation）
@@ -83,20 +93,18 @@ public class PendoloLyricView extends View {
     private TickListener tickListener;
 
     private boolean running = false;
-    private long lastFrameNs = -1L;
 
-    private final Choreographer.FrameCallback frameCallback = new Choreographer.FrameCallback() {
-        @Override
-        public void doFrame(long frameTimeNanos) {
-            if (!running) return;
-            long deltaNs = lastFrameNs < 0 ? 0 : frameTimeNanos - lastFrameNs;
-            lastFrameNs = frameTimeNanos;
-            float dt = Math.min(0.032f, deltaNs / 1_000_000_000f); // RK4 小步长更稳
-            stepSpring(dt);
-            invalidate();
-            Choreographer.getInstance().postFrameCallback(this);
-        }
-    };
+    // 绘制期度量缓存（键 = 行号×16+距离）：字号/宽度一行一次，绘制期零 measureText
+    private final java.util.HashMap<Integer, float[]> metricCache = new java.util.HashMap<>();
+    private final java.util.HashMap<Integer, float[]> fillWidthCache = new java.util.HashMap<>();
+    private float[] sizesBuf = new float[0], heightsBuf = new float[0],
+            widthsBuf = new float[0], anglesBuf = new float[0];
+
+    // 副歌背光渐变缓存（颜色 + 半径固化；透明度走 Paint.alpha 调制，避免每帧新建 shader）
+    private final Paint haloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private android.graphics.RadialGradient haloGrad;
+    private int haloGradColor;
+    private float haloGradR = -1f;
 
     public PendoloLyricView(Context context) { super(context); init(); }
     public PendoloLyricView(Context context, AttributeSet attrs) { super(context, attrs); init(); }
@@ -119,6 +127,9 @@ public class PendoloLyricView extends View {
         springVel = 0f;
         springTarget = 0f;
         fitCache.clear();
+        metricCache.clear();
+        fillWidthCache.clear();
+        lastStepAt = -1L;
         detectChorus();
         lastChorusOn = false;
         chorusChangeAtMs = Long.MIN_VALUE;
@@ -145,6 +156,13 @@ public class PendoloLyricView extends View {
 
     public void updatePosition(int positionMs) {
         this.positionMs = positionMs;
+        // 进度锚点：200ms 节拍之间由 onDraw 外推（暂停/拖动直接锚定，扫字不回跳）
+        long now = SystemClock.uptimeMillis();
+        long delta = (long) positionMs - posAnchorMs;
+        advancing = delta > 0 && delta <= (long) STALE_MS;
+        posAnchorMs = positionMs;
+        posAnchorAtUptime = now;
+        if (!advancing) holdMs = positionMs;
         if (lines.isEmpty()) {
             if (targetIndex != -1) { targetIndex = -1; invalidate(); }
             return;
@@ -159,6 +177,8 @@ public class PendoloLyricView extends View {
             targetIndex = idx;
             springTarget = Math.max(0, idx); // 索引即弹簧目标（负=歌前，钳 0）
         }
+        // 弹簧与扫字都靠绘制自驱：新位置到达即催一帧
+        postInvalidateOnAnimation();
     }
 
     public void setColors(int primary, int accent) {
@@ -205,21 +225,22 @@ public class PendoloLyricView extends View {
         lineSize = Math.max(16f, w * ratio);
         lineSizeSmall = lineSize * 0.62f;
         fitCache.clear();
+        metricCache.clear();
+        fillWidthCache.clear();
     }
 
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         running = true;
-        lastFrameNs = -1L;
-        Choreographer.getInstance().postFrameCallback(frameCallback);
+        lastStepAt = -1L;
+        postInvalidateOnAnimation();
     }
 
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
         running = false;
-        Choreographer.getInstance().removeFrameCallback(frameCallback);
     }
 
     // ===== 单行自适应缩字（永不折行：超宽按比例缩小字号放满可用宽） =====
@@ -247,12 +268,60 @@ public class PendoloLyricView extends View {
         return fit;
     }
 
+    /** 单行度量缓存（键 = 行号×16+距离）：字号自适应 + 宽度只算一次 */
+    private float[] lineMetric(int lineIdx, int d) {
+        int key = (lineIdx << 4) | d;
+        float[] m = metricCache.get(key);
+        if (m != null) return m;
+        String text = lines.get(lineIdx).text;
+        if (text == null) text = "";
+        float scale = d == 0 ? ACTIVE_SCALE : neighborScale(d);
+        float size = fitSize(text, lineSize * scale);
+        textPaint.setTextSize(size);
+        m = new float[]{size, textPaint.measureText(text)};
+        metricCache.put(key, m);
+        return m;
+    }
+
+    /** 扫字词宽缓存（末位放总宽）：一行一次测量 */
+    private float[] fillMetric(int lineIdx, int d) {
+        int key = (lineIdx << 4) | d;
+        float[] w = fillWidthCache.get(key);
+        if (w != null) return w;
+        List<KrcParser.LyricWord> words = lines.get(lineIdx).words;
+        textPaint.setTextSize(lineMetric(lineIdx, d)[0]);
+        int n = words != null ? words.size() : 0;
+        w = new float[n + 1];
+        float total = 0f;
+        for (int i = 0; i < n; i++) {
+            w[i] = textPaint.measureText(words.get(i).text);
+            total += w[i];
+        }
+        w[n] = total;
+        fillWidthCache.put(key, w);
+        return w;
+    }
+
     // ===== 绘制 =====
 
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         if (layoutW <= 0) return;
+
+        long now = SystemClock.uptimeMillis();
+
+        // 棘轮弹簧：按真实帧间隔积分（dt 钳制防跳帧发散），帧率无关
+        if (lastStepAt < 0) lastStepAt = now;
+        float dt = Math.min(0.032f, (now - lastStepAt) / 1000f);
+        lastStepAt = now;
+        if (dt > 0f) stepSpring(dt);
+
+        // 位置外推：200ms 节拍之间按单调时钟推进；tick 静默超阈视为暂停
+        long since = now - posAnchorAtUptime;
+        boolean posRunning = advancing && since <= (long) STALE_MS;
+        if (posRunning) holdMs = posAnchorMs + Math.min(since, (long) SMOOTH_MAX_MS);
+        renderMs = holdMs;
 
         if (lines.isEmpty() || targetIndex < 0) return;
 
@@ -276,20 +345,20 @@ public class PendoloLyricView extends View {
         // 行高/宽度数组：每行字号含 scale（active 1.25×，邻行递减 0.08/行到 0.7 下限），
         // 超宽自动缩字（单行不折行）；行间距随缩后字号自适应
         int win = windowEnd - windowStart + 1;
-        float[] heights = new float[win];
-        float[] widths = new float[win];
+        if (sizesBuf.length < win) {
+            sizesBuf = new float[win]; heightsBuf = new float[win];
+            widthsBuf = new float[win]; anglesBuf = new float[win];
+        }
+        float[] sizes = sizesBuf, heights = heightsBuf, widths = widthsBuf;
         for (int i = windowStart; i <= windowEnd; i++) {
-            int d0 = Math.abs(i - targetIndex);
-            float scale0 = (i != targetIndex) ? neighborScale(d0) : ACTIVE_SCALE;
-            String text = lines.get(i).text;
-            float size = fitSize(text, lineSize * scale0);
-            textPaint.setTextSize(size);
-            widths[i - windowStart] = textPaint.measureText(text);
-            heights[i - windowStart] = size * 1.35f;
+            float[] m = lineMetric(i, Math.abs(i - targetIndex)); // 字号/宽度缓存，零 measureText
+            sizes[i - windowStart] = m[0];
+            widths[i - windowStart] = m[1];
+            heights[i - windowStart] = m[0] * 1.35f;
         }
 
         // 角度链：中心 0°，相邻按行高自适应
-        float[] angles = new float[win];
+        float[] angles = anglesBuf;
         int anchor = targetIndex - windowStart;
         if (anchor >= 0 && anchor < angles.length) {
             angles[anchor] = 0f;
@@ -326,16 +395,24 @@ public class PendoloLyricView extends View {
 
             drawArcLine(canvas, line, x, y,
                     rawAngle - trackOffset * (isActive ? TEXT_ROTATION_CORRECTION : 0f),
-                    isActive, alpha, scale, isActive ? chorusAnim : 0f);
+                    isActive, alpha, scale,
+                    sizes[i - windowStart], widths[i - windowStart],
+                    isActive ? chorusAnim : 0f);
         }
+
+        // 只在播放中（位置在走）/弹簧未收敛/副歌渐入渐出时自刷，静止不再空转 60fps
+        boolean moving = Math.abs(springPos - springTarget) > 0.002f || Math.abs(springVel) > 0.002f;
+        boolean chorusAnimating = chorusChangeAtMs != Long.MIN_VALUE
+                && now - chorusChangeAtMs < CHORUS_TRANSITION_MS;
+        if (posRunning || chorusAnimating || moving) postInvalidateOnAnimation();
     }
 
     /** 弧上一行：文本沿切线旋转；超宽缩字单行铺排；当前行扫字+辉光；chorusAnim 副歌呈现进度 0~1 */
     private void drawArcLine(Canvas canvas, KrcParser.LyricLine line, float x, float y,
-                             float angle, boolean isActive, float alpha, float scale, float chorusAnim) {
+                             float angle, boolean isActive, float alpha, float scale,
+                             float size, float total, float chorusAnim) {
         String text = line.text;
-        float size = fitSize(text, lineSize * scale); // scale 已含 active 1.25×（防双重放大）
-        textPaint.setTextSize(size);
+        textPaint.setTextSize(size); // 字号含 active 1.25×（防双重放大），由 lineMetric 缓存
 
         int sc = canvas.save();
         canvas.rotate((float) Math.toDegrees(angle), x, y);
@@ -343,7 +420,6 @@ public class PendoloLyricView extends View {
         android.graphics.Paint.FontMetrics fm = textPaint.getFontMetrics();
         float lineH = size * 1.35f;
         float baseline = y - (fm.ascent + fm.descent) * 0.5f; // 垂直居中于弧点
-        float total = textPaint.measureText(text);
 
         if (!isActive) {
             textPaint.setColor(withAlpha(colorPrimary, alpha * 0.52f));
@@ -372,9 +448,9 @@ public class PendoloLyricView extends View {
         float fillWidth;
         long lineEnd = line.startTime + Math.max(line.duration, 1L);
         if (words != null && !words.isEmpty()) {
-            fillWidth = computeFillWidth(words);
+            fillWidth = computeFillWidth(words, targetIndex, 0);
         } else {
-            float t = (positionMs - line.startTime) / (float) (lineEnd - line.startTime);
+            float t = (renderMs - line.startTime) / (float) (lineEnd - line.startTime);
             fillWidth = total * clamp01(t);
         }
         if (fillWidth > 0.5f) {
@@ -443,29 +519,24 @@ public class PendoloLyricView extends View {
         canvas.restoreToCount(sc);
     }
 
-    /** 按词时间算已扫宽度（词内线性插值） */
-    private float computeFillWidth(List<KrcParser.LyricWord> words) {
-        float total = 0f;
-        float[] widths = new float[words.size()];
-        for (int i = 0; i < words.size(); i++) {
-            widths[i] = textPaint.measureText(words.get(i).text);
-            total += widths[i];
-        }
+    /** 按词时间算已扫宽度（词内线性插值；词宽缓存，绘制期零分配/零测量） */
+    private float computeFillWidth(List<KrcParser.LyricWord> words, int lineIdx, int d) {
+        float[] widths = fillMetric(lineIdx, d);
+        int n = words.size();
         float fill = 0f;
-        for (int i = 0; i < words.size(); i++) {
+        for (int i = 0; i < n; i++) {
             KrcParser.LyricWord w = words.get(i);
             long end = w.startTime + Math.max(w.duration, 1L);
-            if (positionMs >= end) {
+            if (renderMs >= end) {
                 fill += widths[i];
-            } else if (positionMs > w.startTime) {
-                float t = (positionMs - w.startTime) / (float) (end - w.startTime);
-                fill += widths[i] * t;
+            } else if (renderMs > w.startTime) {
+                fill += widths[i] * ((renderMs - w.startTime) / (float) (end - w.startTime));
                 break;
             } else {
                 break;
             }
         }
-        return Math.min(fill, total);
+        return Math.min(fill, widths[n]);
     }
 
     /** 副歌行背光软光斑（folia chorus halo 直译：42% 处径向渐变，0.14/0.035 双 alpha 带→透明） */
@@ -476,21 +547,24 @@ public class PendoloLyricView extends View {
         if (op < 0.01f) return;
         float gx = x - totalW / 2f + totalW * 0.42f;
         float r = Math.max(totalW * 0.62f, sizeForHalo());
-        int c1 = withAlpha(colorAccent, 0.14f * op);
-        int c2 = withAlpha(colorAccent, 0.035f * op);
-        android.graphics.RadialGradient g = new android.graphics.RadialGradient(
-                0f, 0f, r,
-                new int[]{c1, c2, 0x00000000},
-                new float[]{0f, 0.55f, 0.82f},
-                Shader.TileMode.CLAMP);
-        Paint hp = new Paint(Paint.ANTI_ALIAS_FLAG);
-        hp.setShader(g);
-        hp.setStyle(Paint.Style.FILL);
+        // 渐变按颜色+半径固化（透明走 Paint.alpha 调制）：不再每帧新建 shader
+        if (haloGrad == null || haloGradColor != colorAccent || Math.abs(r - haloGradR) > 1f) {
+            haloGrad = new android.graphics.RadialGradient(
+                    0f, 0f, r,
+                    new int[]{withAlpha(colorAccent, 0.14f), withAlpha(colorAccent, 0.035f), 0x00000000},
+                    new float[]{0f, 0.55f, 0.82f},
+                    Shader.TileMode.CLAMP);
+            haloGradColor = colorAccent;
+            haloGradR = r;
+        }
+        haloPaint.setShader(haloGrad);
+        haloPaint.setStyle(Paint.Style.FILL);
+        haloPaint.setAlpha((int) (Math.min(1f, op) * 255));
         int sc = canvas.save();
         canvas.translate(gx, y);
         // 椭圆：横拉伸铺满行宽，竖向收敛到块高（folia rounded-2xl inset -0.7em/-1.1em 的椭圆近似）
         canvas.scale(1f, Math.max(0.42f, Math.min(1f, blockH / (r * 1.2f))));
-        canvas.drawCircle(0f, 0f, r, hp);
+        canvas.drawCircle(0f, 0f, r, haloPaint);
         canvas.restoreToCount(sc);
     }
 

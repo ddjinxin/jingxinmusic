@@ -6,6 +6,7 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RenderEffect;
 import android.graphics.Shader;
+import android.os.SystemClock;
 import android.util.AttributeSet;
 import android.view.View;
 
@@ -45,6 +46,11 @@ public class GlowLyricView extends View {
 
     private static final long LINE_EXIT_MS = 300L;  // 旧行退场（folia exit 0.3s）
 
+    /** 位置外推上限（略大于 200ms 进度节拍，防越位） */
+    private static final float SMOOTH_MAX_MS = 260f;
+    /** tick 静默阈值：超过即视为暂停/拖动，停止外推与自刷 */
+    private static final float STALE_MS = 350f;
+
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     // ===== 低版本渲染降级（BYD Android 5.1 车机 native 崩溃实锤：见诊断日志 2026-10-31）=====
@@ -59,10 +65,25 @@ public class GlowLyricView extends View {
     private Intensity intensity = Intensity.NORMAL;
     private int positionMs;
 
+    // ===== 进度锚点（200ms 节拍之间按单调时钟外推，动画才是帧级连续） =====
+    private long posAnchorMs;
+    private long posAnchorAtUptime;
+    private boolean advancing;
+    private long holdMs;        // 上一帧实际渲染位置（暂停/拖动后冻结，不回跳）
+    private long renderMs;      // 本帧渲染位置
+
+    private float densityF = 1f;
+    private float baselineLine;    // 当前行基线（换行时算一次）
+    private float baselineExit;    // 退场行基线
+    private boolean needAnim;      // 本帧仍有转场动画（决定是否继续自刷）
+
     // ===== 当前行的词配置（确定性随机：seed = line.startTime，换行/重绘不重排） =====
     private static final class WordConf {
         KrcParser.LyricWord word;   // null = 纯 LRC 伪词（整行一个）
         String text;
+        char[] chars;              // 字形缓存（绘制期零 String/valueOf 分配）
+        float[] glyphCx;           // 逐字素中心 X（相对词中心）
+        float totalW;              // 词总宽（字素宽之和）
         float cx, cy;              // 安放中心（含随机散布）
         float driftX, driftY;      // waiting 预摆位漂移（spring 起点用）
         float baseScale;           // 各自稳定 scale
@@ -94,6 +115,7 @@ public class GlowLyricView extends View {
 
     private void init() {
         textPaint.setTextAlign(Paint.Align.CENTER);
+        densityF = getResources().getDisplayMetrics().density;
     }
 
     // ===== 对外接口（与 StarLyricView 同构，EffectPage 零适配） =====
@@ -102,6 +124,10 @@ public class GlowLyricView extends View {
         this.lines = (data != null && data.lines != null) ? data.lines : Collections.emptyList();
         this.currentIndex = -1;
         exitConfs = null;
+        advancing = false;
+        posAnchorMs = 0;
+        posAnchorAtUptime = SystemClock.uptimeMillis();
+        holdMs = 0;
         requestLayout();
         invalidate();
     }
@@ -109,6 +135,13 @@ public class GlowLyricView extends View {
     /** 进度回调：换行判定（二分找 currentTime >= startTime 的最后一行） */
     public void updatePosition(int positionMs) {
         this.positionMs = positionMs;
+        // 进度锚点：200ms 节拍之间由 onDraw 外推；暂停/拖动直接锚定（渲染位置不回跳）
+        long now = SystemClock.uptimeMillis();
+        long delta = (long) positionMs - posAnchorMs;
+        advancing = delta > 0 && delta <= (long) STALE_MS;
+        posAnchorMs = positionMs;
+        posAnchorAtUptime = now;
+        if (!advancing) holdMs = positionMs;
         if (lines.isEmpty()) {
             if (currentIndex != -1) { currentIndex = -1; exitConfs = null; invalidate(); }
             return;
@@ -120,7 +153,8 @@ public class GlowLyricView extends View {
             else hi = mid - 1;
         }
         if (idx != currentIndex) onLineChanged(idx);
-        postInvalidateOnAnimation();
+        if (advancing) postInvalidateOnAnimation(); // 播放中逐帧推进
+        else invalidate();
     }
 
     public void setHighlightColor(int color) {
@@ -142,8 +176,9 @@ public class GlowLyricView extends View {
         // 旧行退场快照：定格当前词视觉参数（外推放大+模糊淡出）
         if (wordConfs.length > 0 && exitConfs == null) {
             exitConfs = wordConfs;
-            exitStartMs = System.currentTimeMillis();
+            exitStartMs = SystemClock.uptimeMillis();
             exitTextSize = lineTextSize;
+            baselineExit = baselineFromCenter(exitTextSize);
         }
         currentIndex = newIndex;
         if (newIndex < 0 || newIndex >= lines.size()) {
@@ -157,10 +192,10 @@ public class GlowLyricView extends View {
         if (lineTransitionClass == 2) {          // micro：无行动画
             lineEnterMs = -1L;
         } else if (lineTransitionClass == 1) {   // short：轻量档
-            lineEnterMs = System.currentTimeMillis();
+            lineEnterMs = SystemClock.uptimeMillis();
             lineEnterDuration = Math.max(45L, Math.min(60L, dur * 45 / 100));
         } else {                                 // normal：clamp(dur×0.34, 220~420)
-            lineEnterMs = System.currentTimeMillis();
+            lineEnterMs = SystemClock.uptimeMillis();
             lineEnterDuration = Math.min(420L, Math.max(220L, Math.max(dur, 120L) * 34 / 100));
         }
         invalidate();
@@ -185,6 +220,7 @@ public class GlowLyricView extends View {
         if (!hasWords) {
             float size = fitTextSize(line.text, textSizeCurrent);
             lineTextSize = size;
+            baselineLine = baselineFromCenter(size);
             WordConf c = new WordConf();
             c.word = null;
             c.text = line.text != null ? line.text : "";
@@ -193,8 +229,9 @@ public class GlowLyricView extends View {
             c.driftX = 0; c.driftY = -30f * density;
             c.baseScale = interlude ? 1.5f : 1f;
             c.rotate = 0; c.passedRotate = 0;
-            c.state = 0; c.stateChangeMs = System.currentTimeMillis();
+            c.state = 0; c.stateChangeMs = SystemClock.uptimeMillis();
             wordConfs = new WordConf[]{ c };
+            buildGlyphCache(c);
             return;
         }
 
@@ -227,6 +264,7 @@ public class GlowLyricView extends View {
             }
         }
         lineTextSize = size;
+        baselineLine = baselineFromCenter(size);
 
         // 行排版锚点（folia justify：calm/normal 居中；chaotic 2/5 概率偏置起/终点）
         float startX;
@@ -259,10 +297,29 @@ public class GlowLyricView extends View {
                 c.cx += (rand(seed, i, 8) > 0.5f ? -1f : 1f) * spread * 1.4f;
             }
             c.state = 0;
-            c.stateChangeMs = System.currentTimeMillis();
+            c.stateChangeMs = SystemClock.uptimeMillis();
             wordConfs[i] = c;
             x += widths[i] + gapAfter;
         }
+        // 字形缓存：逐字素宽/中心一次算好，绘制期零测量（顺滑关键）
+        for (WordConf c : wordConfs) buildGlyphCache(c);
+    }
+
+    /** 字形缓存（一行一次）：逐字素宽 + 中心 X（相对词中心）；绘制期零 String/valueOf 分配 */
+    private void buildGlyphCache(WordConf c) {
+        String text = c.text != null ? c.text : "";
+        int n = text.length();
+        if (n == 0) { c.chars = null; c.glyphCx = null; c.totalW = 0f; return; }
+        textPaint.setTextSize(lineTextSize);
+        float[] w = new float[n];
+        float total = 0f;
+        for (int i = 0; i < n; i++) { w[i] = textPaint.measureText(text, i, i + 1); total += w[i]; }
+        char[] chars = new char[n];
+        text.getChars(0, n, chars, 0);
+        float[] cx = new float[n];
+        float x = -total / 2f;
+        for (int i = 0; i < n; i++) { cx[i] = x + w[i] / 2f; x += w[i]; }
+        c.chars = chars; c.glyphCx = cx; c.totalW = total;
     }
 
     /** 行总宽：词宽 + 防重叠 gap（active 峰值溢出半宽之和，folia 公式） */
@@ -326,14 +383,22 @@ public class GlowLyricView extends View {
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         if (layoutW <= 0) return;
-        long now = System.currentTimeMillis();
 
-        // 旧行退场：定格参数外推——放大 1.1×、二次淡出、模糊（folia exit: scale1.1/blur20/0.3s）
+        long now = SystemClock.uptimeMillis();
+        // 位置外推：200ms 节拍之间按单调时钟推进；tick 静默超阈视为暂停/拖动
+        long since = now - posAnchorAtUptime;
+        boolean running = advancing && since <= (long) STALE_MS;
+        if (running) holdMs = posAnchorMs + Math.min(since, (long) SMOOTH_MAX_MS);
+        renderMs = holdMs;
+        needAnim = false;
+
+        // 旧行退场：定格参数外推——放大 1.1×、二次淡出（folia exit: scale1.1/0.3s）
         if (exitConfs != null) {
             float t = (now - exitStartMs) / (float) LINE_EXIT_MS;
             if (t >= 1f) {
                 exitConfs = null;
             } else {
+                needAnim = true;
                 float fade = (1f - t) * (1f - t);
                 float exScale = 1f + 0.1f * t;
                 textPaint.setTextSize(exitTextSize);
@@ -345,10 +410,9 @@ public class GlowLyricView extends View {
                     int sc = canvas.save();
                     canvas.rotate(c.lastRotate, c.cx, c.cy);
                     canvas.scale(c.lastScale * exScale, c.lastScale * exScale, c.cx, c.cy);
-                    canvas.drawText(c.text, c.cx, c.cy + baselineFromCenter(exitTextSize), textPaint);
+                    canvas.drawText(c.text, c.cx, c.cy + baselineExit, textPaint);
                     canvas.restoreToCount(sc);
                 }
-                postInvalidateOnAnimation();
             }
         }
 
@@ -357,11 +421,12 @@ public class GlowLyricView extends View {
             drawLine(canvas, now);
         }
 
-        postInvalidateOnAnimation(); // 呼吸/辉光常驻
+        // 只在播放中（位置在走）或仍有转场动画时自刷，暂停/静止不再空转 60fps
+        if (running || needAnim) postInvalidateOnAnimation();
     }
 
     private void drawLine(Canvas canvas, long now) {
-        float density = getResources().getDisplayMetrics().density;
+        float density = densityF;
 
         // 行入场进度（normal：alpha 0→1 / scale 0.9→1 / blur 10→0；fast 更轻；micro 无）
         float enterT = 1f;
@@ -370,7 +435,7 @@ public class GlowLyricView extends View {
         if (lineEnterMs > 0) {
             enterT = (now - lineEnterMs) / (float) lineEnterDuration;
             if (enterT >= 1f) { enterT = 1f; lineEnterMs = -1L; }
-            else postInvalidateOnAnimation();
+            else needAnim = true; // 入场过渡未完：本帧后继续自刷
         }
         if (enterT < 1f && lineTransitionClass != 2) {
             boolean fast = lineTransitionClass == 1;
@@ -437,8 +502,8 @@ public class GlowLyricView extends View {
             // 纯 LRC 伪词：整行按行时间三态（行首→行尾）
             KrcParser.LyricLine line = lines.get(currentIndex);
             long start = line.startTime, end = start + Math.max(line.duration, 1L);
-            float pos01 = positionMs < start ? 0f
-                    : positionMs > end ? 1f : (positionMs - start) / (float) (end - start);
+            float pos01 = renderMs < start ? 0f
+                    : renderMs > end ? 1f : (renderMs - start) / (float) (end - start);
             if (pos01 <= 0f) { c.lastAlpha = 0; return; }
             float glow = (float) Math.sin(Math.min(1f, pos01) * Math.PI); // 行全程 0→1→0 光晕
             alpha = Math.min(1f, 0.12f + glow * 1.25f);
@@ -490,9 +555,9 @@ public class GlowLyricView extends View {
     private int computeState(WordConf c) {
         long look = lineTransitionClass == 2 ? LOOKAHEAD_INSTANT
                 : lineTransitionClass == 1 ? LOOKAHEAD_FAST : LOOKAHEAD_NORMAL;
-        if (c.word == null) return positionMs >= lines.get(currentIndex).startTime ? 1 : 0;
-        if (positionMs < c.word.startTime - look) return 0;
-        if (positionMs <= activeEndOf(c)) return 1;
+        if (c.word == null) return renderMs >= lines.get(currentIndex).startTime ? 1 : 0;
+        if (renderMs < c.word.startTime - look) return 0;
+        if (renderMs <= activeEndOf(c)) return 1;
         return 2;
     }
 
@@ -512,7 +577,7 @@ public class GlowLyricView extends View {
         int sc = canvas.save();
         if (rotate != 0f) canvas.rotate(rotate, c.cx, c.cy);
         if (scale != 1f) canvas.scale(scale, scale, c.cx, c.cy);
-        canvas.drawText(c.text, c.cx, c.cy + baselineFromCenter(lineTextSize), textPaint);
+        canvas.drawText(c.text, c.cx, c.cy + baselineLine, textPaint);
         canvas.restoreToCount(sc);
         c.lastAlpha = alpha; c.lastScale = scale; c.lastRotate = rotate;
     }
@@ -533,10 +598,11 @@ public class GlowLyricView extends View {
         canvas.scale(scale, scale);
         if (rotate != 0f) canvas.rotate(rotate);
 
-        float baseline = baselineFromCenter(lineTextSize);
+        float baseline = baselineLine;
 
-        // 字素均分时长（folia buildEvenGraphemeTimings）
-        int charCount = c.text.length();
+        // 字素均分时长（folia buildEvenGraphemeTimings）；字宽/中心已预布局
+        char[] chars = c.chars;
+        int charCount = chars != null ? chars.length : 0;
         long wStart = c.word.startTime;
         long wDur = Math.max(1L, activeEndOf(c) - wStart);
         float rInner = lineTextSize * 0.35f, rOuter = lineTextSize * 0.6f;
@@ -545,25 +611,22 @@ public class GlowLyricView extends View {
             // 辉光两遍：内圈（α0.7）/外圈（α1）——每个字独立的正弦 ramp
             // 低版本（LIGHT_GLOW）降级：两遍合一、半径减半——单帧阴影层调用次数减半再减半
             int glowPasses = LIGHT_GLOW ? 1 : 2;
+            float[] cx = c.glyphCx;
+            textPaint.setColor(0); // 辉光层文字本体透明（shadow 照常投影）
             for (int pass = 0; pass < glowPasses; pass++) {
                 float radius = com.jingxin.jingxinmusic.util.GlowCap.cap(
                         pass == 0 ? (LIGHT_GLOW ? rOuter * 0.5f : rInner) : rOuter);
                 float glowAlphaScale = pass == 0 ? 0.7f : 1f;
-                float x = -textPaint.measureText(c.text) / 2f;
                 for (int i = 0; i < charCount; i++) {
-                    String ch = String.valueOf(c.text.charAt(i));
-                    float cw = textPaint.measureText(ch);
                     long cs = wStart + wDur * i / charCount;
                     long ce = wStart + wDur * (i + 1) / charCount;
-                    float tChar = positionMs <= cs ? 0f
-                            : positionMs >= ce ? 1f : (positionMs - cs) / (float) (ce - cs);
+                    float tChar = renderMs <= cs ? 0f
+                            : renderMs >= ce ? 1f : (renderMs - cs) / (float) (ce - cs);
                     float g = (float) Math.sin(tChar * Math.PI) * glowAlphaScale; // 0→1→0
-                    if (g < 0.02f) { x += cw; continue; }
+                    if (g < 0.02f) continue;
                     int ga = (int) (g * 235);
                     textPaint.setShadowLayer(radius, 0, 0, (ga << 24) | (color & 0xFFFFFF));
-                    textPaint.setColor(0); // 辉光层文字本体透明（shadow 照常投影）
-                    canvas.drawText(ch, x + cw / 2f, baseline, textPaint);
-                    x += cw;
+                    canvas.drawText(chars, i, 1, cx[i], baseline, textPaint);
                 }
             }
         }

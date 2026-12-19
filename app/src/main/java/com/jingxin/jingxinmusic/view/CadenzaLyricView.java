@@ -4,8 +4,8 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.os.SystemClock;
 import android.util.AttributeSet;
-import android.view.Choreographer;
 import android.view.View;
 
 import com.jingxin.jingxinmusic.util.KrcParser;
@@ -56,6 +56,15 @@ public class CadenzaLyricView extends View {
     private List<KrcParser.LyricLine> lines = Collections.emptyList();
     private int targetIndex = -1;
     private int positionMs;
+
+    // ===== 进度锚点（200ms 节拍之间按单调时钟外推：脉动/辉光/漂离才是帧级连续） =====
+    private static final float SMOOTH_MAX_MS = 260f;
+    private static final float STALE_MS = 350f;
+    private long posAnchorMs;
+    private long posAnchorAtUptime;
+    private boolean advancing;
+    private long holdMs;
+    private long renderMs;
     private int colorPrimary = Color.rgb(0xB9, 0xD7, 0xF2);   // 基色（passed/waiting）
     private int colorAccent = Color.rgb(0xC9, 0xE4, 0xFF);    // 高亮色
     private float energy;                                     // 0~1 音乐能量（audioPower 语义）
@@ -76,6 +85,11 @@ public class CadenzaLyricView extends View {
         float passedRotate;       // passed 缓转
         float passedDriftX, passedDriftY; // passed 外漂向量
         boolean isHero;
+        // 字形缓存（一行一次）：绘制期零 String/valueOf/measureText 分配
+        float fontPx;
+        float baseline;
+        char[] chars;
+        float[] glyphCx;
         // 每帧平滑态
         float ax, ay, aRotation, aScale, aBodyAlpha, aBlur, aActiveMix, aGlowAlpha;
         boolean initialized;
@@ -87,18 +101,7 @@ public class CadenzaLyricView extends View {
     private long lineEnterMs = -1L, lineExitStartMs = -1L;
 
     private boolean running = false;
-    private long lastFrameNs = -1L;
     private long startMs;
-
-    private final Choreographer.FrameCallback frameCallback = new Choreographer.FrameCallback() {
-        @Override
-        public void doFrame(long frameTimeNanos) {
-            if (!running) return;
-            lastFrameNs = frameTimeNanos;
-            invalidate();
-            Choreographer.getInstance().postFrameCallback(this);
-        }
-    };
 
     public CadenzaLyricView(Context context) { super(context); init(); }
     public CadenzaLyricView(Context context, AttributeSet attrs) { super(context, attrs); init(); }
@@ -118,11 +121,22 @@ public class CadenzaLyricView extends View {
         this.targetIndex = -1;
         this.prevTargetIndex = -2;
         this.placements = new Placement[0];
+        this.advancing = false;
+        this.posAnchorMs = 0;
+        this.posAnchorAtUptime = SystemClock.uptimeMillis();
+        this.holdMs = 0;
         invalidate();
     }
 
     public void updatePosition(int positionMs) {
         this.positionMs = positionMs;
+        // 进度锚点：200ms 节拍之间由 onDraw 外推；暂停/拖动直接锚定
+        long now = SystemClock.uptimeMillis();
+        long delta = (long) positionMs - posAnchorMs;
+        advancing = delta > 0 && delta <= (long) STALE_MS;
+        posAnchorMs = positionMs;
+        posAnchorAtUptime = now;
+        if (!advancing) holdMs = positionMs;
         if (lines.isEmpty()) {
             if (targetIndex != -1) { targetIndex = -1; placements = new Placement[0]; }
             return;
@@ -137,6 +151,8 @@ public class CadenzaLyricView extends View {
             targetIndex = idx;
             if (idx >= 0) prepareLine(idx);
         }
+        // 词云包络/平滑全在绘制里自驱：新位置到达即催一帧
+        postInvalidateOnAnimation();
     }
 
     public void setColors(int primary, int accent) {
@@ -191,7 +207,7 @@ public class CadenzaLyricView extends View {
                 p.x = 0; p.y = 0;
                 placements[i] = p;
             }
-            lineEnterMs = System.currentTimeMillis();
+            lineEnterMs = SystemClock.uptimeMillis();
             lineExitStartMs = -1L;
             return;
         }
@@ -310,7 +326,7 @@ public class CadenzaLyricView extends View {
             placements[i] = p;
         }
 
-        lineEnterMs = System.currentTimeMillis();
+        lineEnterMs = SystemClock.uptimeMillis();
         lineExitStartMs = -1L;
     }
 
@@ -335,7 +351,29 @@ public class CadenzaLyricView extends View {
         p.passedDriftX = ux * drift + (r.nextFloat() - 0.5f) * 2.4f;
         p.passedDriftY = uy * drift * 0.72f + (r.nextFloat() - 0.5f) * 2f;
         p.isHero = isHero;
+        buildGlyphCache(p, fontPx);
         return p;
+    }
+
+    /** 字形缓存（一行一次）：逐字素中心 X + 基线；绘制期零 String/valueOf/measureText 分配 */
+    private void buildGlyphCache(Placement p, float fontPx) {
+        p.fontPx = fontPx;
+        String text = p.text != null ? p.text : "";
+        int n = text.length();
+        textPaint.setTextSize(fontPx);
+        if (n > 0) {
+            float[] w = new float[n];
+            float total = 0f;
+            for (int i = 0; i < n; i++) { w[i] = textPaint.measureText(text, i, i + 1); total += w[i]; }
+            char[] chars = new char[n];
+            text.getChars(0, n, chars, 0);
+            float[] cx = new float[n];
+            float x = -total / 2f;
+            for (int i = 0; i < n; i++) { cx[i] = x + w[i] / 2f; x += w[i]; }
+            p.chars = chars; p.glyphCx = cx;
+        }
+        Paint.FontMetrics fm = textPaint.getFontMetrics();
+        p.baseline = -(fm.ascent + fm.descent) * 0.5f - fm.descent;
     }
 
     private static void registerRect(List<float[]> rects, Placement p) {
@@ -371,16 +409,14 @@ public class CadenzaLyricView extends View {
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         running = true;
-        startMs = System.currentTimeMillis();
-        lastFrameNs = -1L;
-        Choreographer.getInstance().postFrameCallback(frameCallback);
+        startMs = SystemClock.uptimeMillis();
+        postInvalidateOnAnimation();
     }
 
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
         running = false;
-        Choreographer.getInstance().removeFrameCallback(frameCallback);
     }
 
     // ===== 每帧绘制 =====
@@ -389,8 +425,14 @@ public class CadenzaLyricView extends View {
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         if (layoutW <= 0) return;
-        long now = System.currentTimeMillis();
-        float t = positionMs / 1000f; // 歌曲时间轴(秒)
+        long now = SystemClock.uptimeMillis();
+
+        // 位置外推：200ms 节拍之间按单调时钟推进（脉动/辉光/漂离才是帧级连续）
+        long since = now - posAnchorAtUptime;
+        boolean posRunning = advancing && since <= (long) STALE_MS;
+        if (posRunning) holdMs = posAnchorMs + Math.min(since, (long) SMOOTH_MAX_MS);
+        renderMs = holdMs;
+        float t = renderMs / 1000f; // 歌曲时间轴(秒)
 
         if (targetIndex < 0 || targetIndex >= lines.size() || placements.length == 0) return;
 
@@ -411,7 +453,6 @@ public class CadenzaLyricView extends View {
         // 行将结束的退场（时间驱动：行末后仍保留到 nextLine 前——简化成不提前退场，新行入场覆盖）
 
         // 页心浮动：energy 驱动竖直 lift（±3~11px）+ 慢正弦
-        float ts = (now - startMs) / 1000f;
         float motionEnergy = energy * MOTION_AMOUNT;
         float verticalLift = (float) Math.sin(t * 2.3f) * (3f + motionEnergy * 8f);
         float focusY = layoutH * 0.42f + verticalLift;
@@ -428,6 +469,7 @@ public class CadenzaLyricView extends View {
         float visualMix = 0.21f;    // ≈1-exp(-14/60)
         float glowMix = 0.24f;      // ≈1-exp(-16/60)
 
+        float maxDelta = 0f; // 本帧剩余位移总量（决定是否还需下一帧）
         for (int i = 0; i < placements.length; i++) {
             Placement p = placements[i];
             // 词三态
@@ -475,6 +517,9 @@ public class CadenzaLyricView extends View {
             }
 
             // 指数趋近平滑
+            maxDelta = Math.max(maxDelta, Math.abs(targetX - p.ax) + Math.abs(targetY - p.ay)
+                    + Math.abs(targetScale - p.aScale) * 60f
+                    + Math.abs(targetBodyAlpha - p.aBodyAlpha) * 40f);
             p.ax += (targetX - p.ax) * transformMix;
             p.ay += (targetY - p.ay) * transformMix;
             p.aRotation += (targetRotation - p.aRotation) * transformMix;
@@ -490,20 +535,19 @@ public class CadenzaLyricView extends View {
         }
         canvas.restoreToCount(sc);
 
-        postInvalidateOnAnimation();
+        // 只在播放中 / 入场过渡 / 平滑未收敛时自刷，静止不再空转 60fps
+        boolean lineAnim = lineEnterMs > 0 && now - lineEnterMs < 420L;
+        if (posRunning || lineAnim || maxDelta > 0.02f) postInvalidateOnAnimation();
     }
 
     /** 单词绘制：正文 + 字素/整词辉光 + hero 副歌涟漪省略（folia isChorus 圆环本地暂砍） */
     private void drawPlacement(Canvas canvas, Placement p, float lineOpacity) {
-        textPaint.setTextSize(60f); // 实际字号按 scale 恢复（此处 placeholder，见下）
         // 正文：颜色 = 基色→高亮 混合（activeMix）
         int bodyColor = mixColor(colorPrimary, colorAccent, clamp01(p.aActiveMix));
         int a = (int) (clamp01(p.aBodyAlpha * lineOpacity) * 255);
         if (a <= 2) return;
 
-        // 字号：字体尺寸存于准备态——记录于 p.height 关联（height=fontPx*0.95）
-        float fontPx = p.height / 0.95f;
-        textPaint.setTextSize(fontPx);
+        textPaint.setTextSize(p.fontPx);
 
         // 辉光包络（字素级：非 CJK 逐字母；CJK 整词）
         // folia buildDomTextShadow：三层 40px glow；Android shadowLayer 单层近似（半径40 效果强，乘强度）
@@ -513,8 +557,7 @@ public class CadenzaLyricView extends View {
         canvas.rotate(p.aRotation);
         canvas.scale(p.aScale, p.aScale);
 
-        android.graphics.Paint.FontMetrics fm = textPaint.getFontMetrics();
-        float baseline = -(fm.ascent + fm.descent) * 0.5f - fm.descent;
+        float baseline = p.baseline; // 基线已在准备态算好（绘制期不再取 FontMetrics）
 
         if (p.cjk || p.text.length() <= 1 || LIGHT_GLOW) {
             // 整词辉光 + 正文（低版本降级：非 CJK 短词也走整词路径，跳过逐字母循环）
@@ -526,16 +569,16 @@ public class CadenzaLyricView extends View {
             textPaint.setColor((a << 24) | (bodyColor & 0xFFFFFF));
             canvas.drawText(p.text, 0, baseline, textPaint);
         } else {
-            // 非 CJK：逐字母辉光（每个字母独立 glow 相位）
-            float x = -textPaint.measureText(p.text) / 2f;
+            // 非 CJK：逐字母辉光（每个字母独立 glow 相位）；字宽/中心已预布局
+            char[] chars = p.chars;
+            float[] gcx = p.glyphCx;
+            int n = chars != null ? chars.length : 0;
             float wordDur = Math.max((p.wordEnd - p.wordStart) / 1000f, 0.1f);
-            float perGlyph = wordDur / p.text.length();
-            for (int gi = 0; gi < p.text.length(); gi++) {
-                String ch = String.valueOf(p.text.charAt(gi));
-                float cw = textPaint.measureText(ch);
+            float perGlyph = wordDur / Math.max(n, 1);
+            for (int gi = 0; gi < n; gi++) {
                 // 字素辉光包络（elapsed / (字时长×6) keyframe）
                 float charStart = p.wordStart / 1000f + perGlyph * gi;
-                float gElapsed = positionMs / 1000f - charStart;
+                float gElapsed = renderMs / 1000f - charStart;
                 float gProg = gElapsed <= 0 ? 0f : gElapsed / (perGlyph * 6f);
                 float gEnv = keyframedGlow(clamp01(gProg));
                 float giAlpha = gEnv * glowI;
@@ -546,8 +589,7 @@ public class CadenzaLyricView extends View {
                     textPaint.setShadowLayer(0, 0, 0, 0);
                 }
                 textPaint.setColor((a << 24) | (bodyColor & 0xFFFFFF));
-                canvas.drawText(ch, x + cw / 2f, baseline, textPaint);
-                x += cw;
+                canvas.drawText(chars, gi, 1, gcx[gi], baseline, textPaint);
             }
         }
         textPaint.setShadowLayer(0, 0, 0, 0);
