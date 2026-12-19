@@ -543,13 +543,13 @@ public class ImmersivePageV2 extends StagePage {
             v.setPlaying(playing);
             v.setHostResumed(bgHostResumed);
             v.setNight(night);
-            v.setDominant(com.jingxin.jingxinmusic.util.ThemeColors.getDominantColor());
+            v.setDominant(com.jingxin.jingxinmusic.util.ThemeColors.getBackdropDominant());
         }
     }
 
     /** 当前动态背景的深处色（页面底色/渐变带/侧栏同源）：极光走 Polar，星空走 Star，月夜走 Moon，深海走 Deep，烟雾走 Fog */
     private int backdropDeep(int fallback) {
-        int dominant = com.jingxin.jingxinmusic.util.ThemeColors.getDominantColor();
+        int dominant = com.jingxin.jingxinmusic.util.ThemeColors.getBackdropDominant();
         if (coverColorsTop == 0) return fallback;
         if (bgSkinMode == 3) return PolarBackdropView.deepOf(dominant, night);
         if (bgSkinMode == 4) return StarBackdropView.deepOf(dominant, night);
@@ -562,7 +562,7 @@ public class ImmersivePageV2 extends StagePage {
      *  同帧直接读会拿到上一首的色（切歌后背景不换色，旋屏重建才刷新），侧栏刷新同此道理 */
     private void refreshFogTint() {
         for (BackdropViewBase v : backdrops()) {
-            v.post(() -> v.setDominant(com.jingxin.jingxinmusic.util.ThemeColors.getDominantColor()));
+            v.post(() -> v.setDominant(com.jingxin.jingxinmusic.util.ThemeColors.getBackdropDominant()));
         }
     }
 
@@ -673,8 +673,12 @@ public class ImmersivePageV2 extends StagePage {
         float edgeFade = (dynamicSkin && !night) ? 0.04f : 0f;
         if (coverL != null) coverL.setLeftFade(h.isLandscapeMode ? edgeFade : 0f);
         // 夜间暗层（两皮肤通用：夜间补压一层黑；白天隐藏）
-        dark.setVisibility(night ? View.VISIBLE : View.GONE);
-        darkL.setVisibility(night ? View.VISIBLE : View.GONE);
+        // 动态背景皮肤（烟雾/极光/星空/月夜/深海）例外：各皮肤夜间调色板已按深底亮前景
+        // 设计（deep V 0.09~0.234），文字可读性由色板承担；再叠 40% 黑会把星点/光柱/
+        // 月光高光全部乘 0.6，调好的层次感糊掉——此层为模糊/经典封面准备，动态皮肤撤
+        boolean darkOn = night && bgSkinMode < 2;
+        dark.setVisibility(dynamicSkin && bgSkinMode >= 2 ? View.GONE : (darkOn ? View.VISIBLE : View.GONE));
+        darkL.setVisibility(dynamicSkin && bgSkinMode >= 2 ? View.GONE : (darkOn ? View.VISIBLE : View.GONE));
     }
 
     // ===== 频谱 =====

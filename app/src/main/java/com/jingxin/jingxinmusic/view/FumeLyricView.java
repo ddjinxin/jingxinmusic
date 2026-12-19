@@ -76,6 +76,8 @@ public class FumeLyricView extends View {
 
     private List<KrcParser.LyricLine> lines = Collections.emptyList();
     private boolean[] chorusFlags = new boolean[0];
+    /** 副歌代表制：同一重复文本首次出现的行下标（其余重复行 -1）——避免结尾副歌反复全部升 hero 大字 */
+    private int[] chorusRepresentativeIdx = new int[0];
     private int targetIndex = -2;
     private float positionMs;
 
@@ -317,11 +319,17 @@ public class FumeLyricView extends View {
 
     private void detectChorus() {
         chorusFlags = new boolean[lines.size()];
+        chorusRepresentativeIdx = new int[lines.size()];
+        java.util.Arrays.fill(chorusRepresentativeIdx, -1);
         if (lines.size() < 3) return;
         HashMap<String, Integer> counts = new HashMap<>();
-        for (KrcParser.LyricLine line : lines) {
+        HashMap<String, Integer> firstSeen = new HashMap<>();
+        for (int i = 0; i < lines.size(); i++) {
+            KrcParser.LyricLine line = lines.get(i);
             String t = line != null && line.text != null ? line.text.trim() : "";
             if (t.isEmpty()) continue;
+            Integer first = firstSeen.get(t);
+            if (first == null) firstSeen.put(t, i);
             Integer c = counts.get(t);
             counts.put(t, c != null ? c + 1 : 1);
         }
@@ -329,6 +337,8 @@ public class FumeLyricView extends View {
             String t = lines.get(i).text != null ? lines.get(i).text.trim() : "";
             Integer c = counts.get(t);
             chorusFlags[i] = c != null && c >= 2;
+            Integer first = firstSeen.get(t);
+            chorusRepresentativeIdx[i] = chorusFlags[i] && first != null ? first : -1;
         }
     }
 
@@ -590,7 +600,11 @@ public class FumeLyricView extends View {
         if (glyphCount == 0) return false;
         int li = lineIndexOf(line);
         boolean isChorus = li >= 0 && li < chorusFlags.length && chorusFlags[li];
-        if (isChorus && glyphCount <= 22) return true;
+        // 副歌代表制：同一重复文本只有首次出现那条走无条件 hero 通道；
+        // 结尾副歌反复的后续重复行不再升大字，避免末段 hero 扎堆
+        boolean isChorusRep = isChorus && li < chorusRepresentativeIdx.length
+                && chorusRepresentativeIdx[li] == li;
+        if (isChorusRep && glyphCount <= 22) return true;
         boolean shortEnough = glyphCount >= 4 && glyphCount <= 28;
         float centered = Math.abs(index - total / 2f) / Math.max(total, 1);
         float random = seeded(line.text + ":" + index);
@@ -1366,8 +1380,9 @@ public class FumeLyricView extends View {
 
         float waitingOpacity = (block.hero ? 0.06f : 0.035f) * dim;
         float activeOpacity = (block.hero ? 0.985f : 0.92f) * dim;
-        // passed 样式（textHoldRatio=1 → standard）
-        float passedOpacity = (block.hero ? 0.74f : 0.58f) * dim;
+        // passed 样式（textHoldRatio=1 → standard）；非焦点 hero 与正文同档降亮，
+        // 避免已唱大字块高亮残留堆屏（观感保险，与代表制配合）
+        float passedOpacity = (block.hero && isFocus ? 0.74f : 0.58f) * dim;
         activeGlowBoost *= dim;
         passedGlowBase *= dim;
 

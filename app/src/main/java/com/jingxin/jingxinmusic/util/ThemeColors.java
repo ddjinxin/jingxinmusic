@@ -126,6 +126,19 @@ public class ThemeColors {
         persistDominant(contextRef);  // 同步清除持久化，避免冷启动恢复已失效的旧色
     }
 
+    // ========== 动态背景取色（五皮肤专用：封面连续色相，独立于首页渐变主色链） ==========
+
+    /** 背景皮肤主色（ARGB，仅 H/S 被皮肤消费），-1 = 未取到，各皮肤回落性格兜底 */
+    private static int backdropDominant = -1;
+
+    public static void setBackdropDominant(int color) {
+        backdropDominant = color;
+    }
+
+    public static int getBackdropDominant() {
+        return backdropDominant;
+    }
+
     /** 设置原始封面主色（查表前），同时使动态 6 色缓存失效 */
     public static void setRawDominantColor(int color) {
         rawDominantColor = color;

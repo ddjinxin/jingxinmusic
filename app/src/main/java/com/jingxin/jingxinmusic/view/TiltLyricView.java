@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.os.SystemClock;
 import android.util.AttributeSet;
 import android.view.View;
 
@@ -19,6 +20,14 @@ import java.util.List;
  * 一行歌词按语义拆 1~4 段竖向堆叠居中，随机一段为"倾斜行"（italic 300/字距宽/强调色，
  * 字上下交替波浪错位）；段随演唱逐段揭示（段起始−0.25s 亮），行内逐字递进入场
  * （字序×40/50ms）；演唱字 scale 1→1.15/1.18 正弦脉冲 + 余晖（唱完衰减到 0.25 悬住）。
+ *
+ * 性能约定（v2）：
+ * - 位置插值：进度节拍 200ms（PlayerStateHub），绘制时按锚点 + 单调时钟外推，
+ *   动画真正跑到帧级；tick 间隔超过 STALE_MS 视为暂停，停止外推与自刷。
+ * - 换行预布局：字宽/横向坐标/逐字起唱收尾/入场偏移全部在 prepareLine 算好，
+ *   onDraw 只做算术与绘制，零 measure、零分配。
+ * - 每段独立 Paint：字号/斜切/伪粗只在换行设一次，不再每帧打掉字形排版缓存。
+ * - 按需刷新：仅播放中（位置在走）才 postInvalidateOnAnimation。
  *
  * 语义切分 sentenceSplit（SentenceLayout 直译）：
  * Lv1 标点(，。；！？、…·.,;!?) → Lv2 成对符号(「」『』《》【】()[]{}""最外层保护)
@@ -36,16 +45,35 @@ public class TiltLyricView extends View {
     private static final float CHAR_REF_LENGTH = 20f, LOG_OFFSET = 4f;
     private static final float RESPLIT_THRESHOLD = 1.6f;
     private static final float SCALE_FLOOR_NORMAL = 0.55f, SCALE_FLOOR_TILT = 0.5f;
+    /** 字号整体缩放（用户要求缩小 10%） */
+    private static final float FONT_SIZE_MUL = 0.9f;
 
-    private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    // ===== 动画节拍 =====
+    /** 单字入场窗口（revealT 归一 0~1 区间） */
+    private static final float REVEAL_WINDOW = 0.32f;
+    /** 逐字入场偏移总跨度上限（保证末字能到全亮） */
+    private static final float REVEAL_STAGGER_MAX = 0.68f;
+    /** 位置外推上限（略大于 200ms 进度节拍，防越位） */
+    private static final float SMOOTH_MAX_MS = 260f;
+    /** tick 静默阈值：超过即视为暂停/拖动，停止外推与自刷 */
+    private static final float STALE_MS = 350f;
+
+    /** 仅用于换行时的老式宽度估算（computeScale），绘制不再使用 */
+    private final Paint measurePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private List<KrcParser.LyricLine> lines = Collections.emptyList();
     private int targetIndex = -1;
-    private int positionMs;
     private int colorPrimary = Color.rgb(0xC9, 0xE4, 0xFF);
     private int colorAccent = Color.rgb(0x8E, 0xE8, 0xD8);
 
     private int layoutW, layoutH;
+
+    // ===== 进度锚点（插值用） =====
+    private long posAnchorMs;
+    private long posAnchorAtUptime;
+    private boolean advancing;
+    /** 上一帧实际渲染的位置：暂停/拖动后冻结在此，避免回跳 */
+    private long holdMs;
 
     // ===== 段（一行一次准备，行种子确定） =====
     private static final class Segment {
@@ -54,12 +82,21 @@ public class TiltLyricView extends View {
         boolean isTilt;           // 倾斜行（italic/波浪/强调色）
         boolean isShortLastLine;  // 短尾放大
         long segStart, segEnd;    // 段起唱/收尾 ms
+
+        // 预布局（换行/尺寸变化时算一次）
+        Paint paint;              // 本段专用 Paint（样式与字号固定）
+        float fontSize;
+        float leftX;              // 段左边界（屏幕坐标）
+        float[] charX;            // 每字左边界（段内相对）
+        float[] charW;            // 每字宽度
+        float[] charSt;           // 字起唱（相对行起点 ms）
+        float[] charEn;           // 字收尾（相对行起点 ms）
+        float[] charStagger;      // 每字入场偏移（revealT 归一单位）
+        int lastColor;            // 上一帧末色（跳过重复 setColor）
     }
+
     private Segment[] segments = new Segment[0];
     private float scaleMultiplier = 1f;
-    private long lastLayoutLineStart = Long.MIN_VALUE;
-
-    private long lastFrameMs = -1L;
 
     public TiltLyricView(Context context) { super(context); init(); }
     public TiltLyricView(Context context, AttributeSet attrs) { super(context, attrs); init(); }
@@ -68,7 +105,7 @@ public class TiltLyricView extends View {
     }
 
     private void init() {
-        textPaint.setTextAlign(Paint.Align.CENTER);
+        measurePaint.setTextAlign(Paint.Align.CENTER);
     }
 
     // ===== 对外接口 =====
@@ -77,12 +114,23 @@ public class TiltLyricView extends View {
         this.lines = (data != null && data.lines != null) ? data.lines : Collections.emptyList();
         this.targetIndex = -1;
         this.segments = new Segment[0];
-        lastLayoutLineStart = Long.MIN_VALUE;
+        this.advancing = false;
+        this.posAnchorMs = 0;
+        this.posAnchorAtUptime = SystemClock.uptimeMillis();
+        this.holdMs = 0;
         invalidate();
     }
 
     public void updatePosition(int positionMs) {
-        this.positionMs = positionMs;
+        // 进度锚点：200ms 节拍之间由 onDraw 外推，动画才是帧级连续
+        long now = SystemClock.uptimeMillis();
+        long delta = (long) positionMs - posAnchorMs;
+        advancing = delta > 0 && delta <= STALE_MS;
+        posAnchorMs = positionMs;
+        posAnchorAtUptime = now;
+        // 非正常推进（暂停/拖动/seek）：直接锚定，渲染位置不回跳
+        if (!advancing) holdMs = positionMs;
+
         if (lines.isEmpty()) {
             if (targetIndex != -1) { targetIndex = -1; segments = new Segment[0]; }
             return;
@@ -103,6 +151,7 @@ public class TiltLyricView extends View {
     public void setColors(int primary, int accent) {
         if (primary != 0) colorPrimary = primary;
         if (accent != 0) colorAccent = accent;
+        for (Segment s : segments) s.lastColor = 0;
         invalidate();
     }
 
@@ -110,8 +159,17 @@ public class TiltLyricView extends View {
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
         layoutW = w; layoutH = h;
-        lastLayoutLineStart = Long.MIN_VALUE; // 尺寸变化重排
         if (targetIndex >= 0 && targetIndex < lines.size()) prepareLine(targetIndex);
+    }
+
+    /** 基准字号（未乘 FONT_SIZE_MUL：按宽缩放/重切判定沿用原基准，切分行为不变） */
+    private float basePxRaw() {
+        return Math.max(layoutW * 0.06875f, 90f);
+    }
+
+    /** 实际排版基准字号（已乘 FONT_SIZE_MUL；行高/段距同比例） */
+    private float basePx() {
+        return basePxRaw() * FONT_SIZE_MUL;
     }
 
     // ===== 准备：一行 → 段列表 =====
@@ -144,8 +202,8 @@ public class TiltLyricView extends View {
             tiltIdx = candidates.get((int) (seededRandom(seed, 200) * candidates.size()));
         }
 
-        // 段结构 + 超宽检测
-        float basePx = Math.max(layoutW * 0.06875f, 90f);
+        // 段结构 + 超宽检测（基准用原字号：按宽缩放会约掉基准，字号缩放必须放在 scale 之后）
+        float basePx = basePxRaw();
         float available = Math.max(320f, layoutW) * 0.85f;
 
         segments = buildSegments(merged, tiltIdx, fullText);
@@ -178,7 +236,9 @@ public class TiltLyricView extends View {
                 last.isShortLastLine = true;
             }
         }
-        lastLayoutLineStart = line.startTime;
+
+        // 预布局：字宽/坐标/逐字时间/入场偏移（换行与尺寸变化各一次）
+        layoutSegments(line, basePx);
     }
 
     private Segment[] buildSegments(List<String> merged, int tiltIdx, String fullText) {
@@ -197,6 +257,82 @@ public class TiltLyricView extends View {
             offsetAccum += raw.length();
         }
         return out;
+    }
+
+    /**
+     * 预布局：每段独立 Paint（字号/斜切/伪粗设一次）+ 字宽表 + 字时间表 + 入场偏移表。
+     * 基类绘制（onDraw）只读这些数组，不再 measureText / 不再改 Paint 样式。
+     */
+    private void layoutSegments(KrcParser.LyricLine line, float basePx) {
+        for (Segment s : segments) {
+            if (s.text == null || s.text.isEmpty()) continue;
+            float shortBoost = s.isShortLastLine ? 1.18f : 1f;
+            s.fontSize = basePx * scaleMultiplier * FONT_SIZE_MUL * (s.isTilt ? 1f : shortBoost);
+
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setTextAlign(Paint.Align.CENTER);
+            p.setTextSize(s.fontSize);
+            p.setTextSkewX(s.isTilt ? -0.25f : 0f);
+            p.setFakeBoldText(!s.isTilt);
+            s.paint = p;
+            s.lastColor = 0;
+
+            final int n = s.text.length();
+            s.charX = new float[n];
+            s.charW = new float[n];
+            float x = 0f;
+            for (int i = 0; i < n; i++) {
+                s.charX[i] = x;
+                s.charW[i] = p.measureText(s.text, i, i + 1);
+                x += s.charW[i];
+            }
+            s.leftX = layoutW / 2f - x / 2f;   // 段内坐标 → 屏幕坐标
+
+            computeCharTimes(s, line);
+            computeCharStagger(s);
+        }
+    }
+
+    /** 逐字起唱/收尾（相对行起点；词内均分，无词按段时长均分） */
+    private void computeCharTimes(Segment s, KrcParser.LyricLine line) {
+        final int n = s.text.length();
+        s.charSt = new float[n];
+        s.charEn = new float[n];
+        final boolean hasWords = line.words != null && !line.words.isEmpty();
+        final long segDur = Math.max(s.segEnd - s.segStart, 300L);
+        final int segChars = Math.max(countNonSpace(s.text), 1);
+        final int segCharBase = hasWords ? countNonSpaceBefore(line.text, s.charOffset) : 0;
+        int visual = 0;
+        for (int i = 0; i < n; i++) {
+            char ch = s.text.charAt(i);
+            if (ch == ' ' || ch == '\u3000') continue;
+            int ci = visual++;
+            if (hasWords) {
+                charTimeByWords(line, s, i, ci, segCharBase + ci, segDur, segChars);
+            } else {
+                float st = (s.segStart - line.startTime) + segDur * ci / (float) segChars;
+                s.charSt[i] = st;
+                s.charEn[i] = st + segDur / (float) segChars;
+            }
+        }
+    }
+
+    /** 入场偏移表：字延迟按字数压到跨度为 REVEAL_STAGGER_MAX，保证末字到全亮 */
+    private void computeCharStagger(Segment s) {
+        final int n = s.text.length();
+        s.charStagger = new float[n];
+        final int visible = Math.max(1, countNonSpace(s.text));
+        final float delay = s.isTilt ? 0.05f : 0.04f;
+        final float step = visible > 1
+                ? Math.min(delay, REVEAL_STAGGER_MAX / (visible - 1))
+                : 0f;
+        int v = 0;
+        for (int i = 0; i < n; i++) {
+            char ch = s.text.charAt(i);
+            if (ch == ' ' || ch == '\u3000') continue;
+            s.charStagger[i] = v * step;
+            v++;
+        }
     }
 
     /** 段起唱/收尾：词区间映射（段内首词 start~尾词 end）；无词按行时长均分 */
@@ -257,10 +393,12 @@ public class TiltLyricView extends View {
     }
 
     private float measureWidth(String text, float px, boolean italic) {
-        textPaint.setTextSize(px);
-        applyTextStyle(italic, false);
-        float w = textPaint.measureText(text) + text.length() * px * (italic ? 0.15f : 0.08f); // letterSpacing
-        applyTextStyle(false, false);
+        measurePaint.setTextSize(px);
+        measurePaint.setTextSkewX(italic ? -0.25f : 0f);
+        measurePaint.setFakeBoldText(!italic);
+        float w = measurePaint.measureText(text) + text.length() * px * (italic ? 0.15f : 0.08f); // letterSpacing
+        measurePaint.setFakeBoldText(false);
+        measurePaint.setTextSkewX(0f);
         return w;
     }
 
@@ -574,15 +712,23 @@ public class TiltLyricView extends View {
         return (float) (x - Math.floor(x));
     }
 
-    // ===== 绘制 =====
+    // ===== 绘制（只读预布局，零 measure、零分配） =====
 
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (layoutW <= 0) return;
-        if (targetIndex < 0 || targetIndex >= lines.size() || segments.length == 0) return;
+        if (layoutW <= 0 || segments.length == 0) return;
+        if (targetIndex < 0 || targetIndex >= lines.size()) return;
 
-        float basePx = Math.max(layoutW * 0.06875f, 90f);
+        // 位置插值：200ms 节拍之间按单调时钟外推；tick 静默超阈视为暂停
+        long now = SystemClock.uptimeMillis();
+        long since = now - posAnchorAtUptime;
+        boolean running = advancing && since <= STALE_MS;
+        if (running) holdMs = posAnchorMs + Math.min(since, (long) SMOOTH_MAX_MS);
+        long renderMs = holdMs;
+
+        KrcParser.LyricLine line = lines.get(targetIndex);
+        float basePx = basePx();
         float gapY = basePx * 0.3f;
 
         // 总高：段数×行高+段距，垂直居中（页心 45%）
@@ -590,134 +736,89 @@ public class TiltLyricView extends View {
         float blockH = segments.length * lineHeight + (segments.length - 1) * gapY;
         float topY = layoutH * 0.45f - blockH / 2f + lineHeight / 2f;
 
-        long lineStart = lines.get(targetIndex).startTime;
-        long lineEnd = lineStart + Math.max(lines.get(targetIndex).duration, 300L);
+        long lineStart = line.startTime;
+        long lineEnd = lineStart + Math.max(line.duration, 300L);
 
         for (int si = 0; si < segments.length; si++) {
             Segment s = segments[si];
-            if (s.text.isEmpty()) continue;
-
+            if (s.text.isEmpty() || s.charW == null) continue;
             // 段可见性：t ≥ 段起唱−250ms 亮，行外灭
-            boolean visible = positionMs >= s.segStart - 250L && positionMs <= lineEnd;
+            if (renderMs < s.segStart - 250L || renderMs > lineEnd) continue;
             float cy = topY + si * (lineHeight + gapY);
-            drawSegmentLine(canvas, s, visible, cy, basePx);
+            drawSegment(canvas, s, cy, lineStart, renderMs);
         }
-        postInvalidateOnAnimation();
+
+        // 只在播放中（位置在走）才自刷，暂停/静止不再空转 60fps
+        if (running) postInvalidateOnAnimation();
     }
 
-    /** 一段一行：整行 reveal（淡入+上浮/倾斜行缩放入场），行内逐字递进 + 演唱脉冲余晖 */
-    private void drawSegmentLine(Canvas canvas, Segment s, boolean visible, float cy, float basePx) {
-        float shortBoost = s.isShortLastLine ? 1.18f : 1f;
-        float fontPx = basePx * scaleMultiplier * (s.isTilt ? 1f : shortBoost);
-        textPaint.setTextSize(fontPx);
-        applyTextStyle(s.isTilt, true);
+    /** 一段一行：整行 reveal（淡入+上浮/倾斜行波浪错位），行内逐字递进 + 演唱脉冲余晖 */
+    private void drawSegment(Canvas canvas, Segment s, float cy, long lineStart, long renderMs) {
+        final Paint p = s.paint;
+        final String text = s.text;
+        final int n = text.length();
+        final float revealT = clamp01((renderMs - (s.segStart - 250L)) / 550f);
+        final float yBase = cy + (s.isTilt ? 24f : 20f) * (1f - revealT);
+        final float wave = s.fontSize / 6f;
+        final int baseColor = s.isTilt ? colorAccent : colorPrimary;
+        final float pulseAmp = s.isTilt ? 0.18f : 0.15f;
+        final float leftX = s.leftX;
+        int lastColor = s.lastColor;
+        int visual = 0;
 
-        paintCharLoop(canvas, s, visible, cy, fontPx);
+        for (int i = 0; i < n; i++) {
+            char ch = text.charAt(i);
+            if (ch == ' ' || ch == '\u3000') continue;
+            int ci = visual++;
 
-        applyTextStyle(false, false);
-    }
+            float appear = clamp01((revealT - s.charStagger[i]) / REVEAL_WINDOW);
+            if (appear <= 0f) continue;
 
-    /** 逐字绘制：入场 reveal（每字延迟 40/50ms）+ 波浪错位（倾斜行）+ 演唱脉冲+余晖 */
-    private void paintCharLoop(Canvas canvas, Segment s, boolean visible, float cy, float fontPx) {
-        // 段入场动画参数
-        long now = System.currentTimeMillis();
-        if (lastFrameMs < 0) lastFrameMs = now;
-        float dt = Math.min(0.064f, (now - lastFrameMs) / 1000f);
-        lastFrameMs = now;
-        float revealT = clamp01((positionMs - (s.segStart - 250L)) / 550f); // 行 reveal 550ms
+            float intensity = charPulseIntensity(renderMs - lineStart, s.charSt[i], s.charEn[i]);
+            float scale = 1f + intensity * pulseAmp;
 
-        // 波浪幅度（倾斜行）
-        float yOffset = fontPx / 6f;
-        float lineW = 0f;
-        float[] charW = new float[s.text.length()];
-        for (int i = 0; i < s.text.length(); i++) {
-            charW[i] = textPaint.measureText(String.valueOf(s.text.charAt(i)));
-            lineW += charW[i];
-        }
-        float x = -lineW / 2f + layoutW / 2f;
-
-        // 字时间（词内均分；无词按段时长均分）
-        long segDur = Math.max(s.segEnd - s.segStart, 300L);
-        java.util.List<KrcParser.LyricWord> words = null;
-        KrcParser.LyricLine line = lines.get(targetIndex);
-        if (line.words != null && !line.words.isEmpty()) words = line.words;
-
-        int visualIdx = 0;
-        for (int i = 0; i < s.text.length(); i++) {
-            char ch = s.text.charAt(i);
-            boolean isSpace = ch == ' ' || ch == '\u3000';
-            if (isSpace) { x += charW[i]; continue; }
-            int ci = visualIdx++;
-
-            // 逐字入场：行内序号×延迟
-            float delay = s.isTilt ? 0.05f : 0.04f;
-            float charAppear = clamp01((revealT * 0.55f - ci * delay) / 0.32f);
-            if (charAppear <= 0f || !visible) { x += charW[i]; continue; }
-
-            // 演唱时间窗（词内均分近似：定位段内全局词，再按字符索引均分词时长）
-            float charStart, charEnd;
-            if (words != null) {
-                float[] ct = charTimeByWords(s, ci, words);
-                charStart = ct[0]; charEnd = ct[1];
-            } else {
-                long segChars = s.text.trim().length();
-                charStart = (s.segStart - line.startTime) + segDur * (ci / Math.max(segChars, 1));
-                charEnd = charStart + segDur / Math.max(segChars, 1);
-            }
-
-            // 逐字脉冲+余晖（folia getCharPulseIntensity 直译，秒制）
-            float intensity = charPulseIntensity(positionMs - line.startTime, charStart, charEnd);
-
-            // 缩放：1 + intensity×(倾斜0.18/正体0.15)，带 60ms 平滑感（近似直接应用）
-            float scale = 1f + intensity * (s.isTilt ? 0.18f : 0.15f);
-
-            // 波浪错位（倾斜行：偶-奇交替 ±yOffset；入场时从 2 倍落位）
-            float yOff = 0f;
+            float y = yBase;
             if (s.isTilt) {
-                float stagger = ci % 2 == 0 ? -1f : 1f;
-                yOff = stagger * yOffset * (1.2f - 0.2f * charAppear);
+                // 波浪错位：奇偶交替 ±，入场时从 1.2 倍落位
+                y += (ci % 2 == 0 ? -wave : wave) * (1.2f - 0.2f * appear);
             }
 
-            // 入场上浮：正体 y+20→0 / 倾斜 y+24→0（随 revealT）
-            float enterRise = s.isTilt ? 24f : 20f;
-            float y = cy + yOff + enterRise * (1f - revealT);
+            int alpha = (int) (appear * 255f);
+            int color = (alpha << 24) | (baseColor & 0xFFFFFF);
+            if (color != lastColor) { p.setColor(color); lastColor = color; }
 
-            int alpha = (int) (charAppear * 255);
-            int color = s.isTilt ? colorAccent : colorPrimary;
-            textPaint.setColor((alpha << 24) | (color & 0xFFFFFF));
-
-            int scSave = canvas.save();
-            canvas.scale(scale, scale, x + charW[i] / 2f, y);
-            canvas.drawText(String.valueOf(ch), x + charW[i] / 2f, y, textPaint);
-            canvas.restoreToCount(scSave);
-
-            x += charW[i];
+            float cx = leftX + s.charX[i] + s.charW[i] / 2f;
+            if (scale > 1.002f) {
+                int sc = canvas.save();
+                canvas.scale(scale, scale, cx, y);
+                canvas.drawText(text, i, i + 1, cx, y, p);
+                canvas.restoreToCount(sc);
+            } else {
+                canvas.drawText(text, i, i + 1, cx, y, p);
+            }
         }
+        s.lastColor = lastColor;
     }
 
-    /** 字时间：段内词匹配（词在段内→词内均分；跨不到则段均分兜底） */
-    private float[] charTimeByWords(Segment s, int ci, List<KrcParser.LyricWord> words) {
-        KrcParser.LyricLine line = lines.get(targetIndex);
-        // 词首字符全局索引 → 段内字符索引
-        int segCharBase = countNonSpaceBefore(line.text, s.charOffset);
-        int ciGlobal = segCharBase + ci;
+    /** 字时间：词内均分；跨不到词则段均分兜底（写入 Segment 预布局数组） */
+    private void charTimeByWords(KrcParser.LyricLine line, Segment s, int i, int ci,
+                                 int ciGlobal, long segDur, int segChars) {
         int gi = 0;
-        for (KrcParser.LyricWord w : words) {
+        for (KrcParser.LyricWord w : line.words) {
             int wLen = countNonSpace(w.text);
             if (ciGlobal < gi + wLen) {
-                // 在此词内
                 int local = ciGlobal - gi;
                 float dur = Math.max(w.duration, 1);
                 float st = w.startTime - line.startTime;
-                return new float[]{st + dur * local / wLen, st + dur * (local + 1) / wLen};
+                s.charSt[i] = st + dur * local / wLen;
+                s.charEn[i] = st + dur * (local + 1) / wLen;
+                return;
             }
             gi += wLen;
         }
-        // 兜底：段均分
-        long segDur = Math.max(s.segEnd - s.segStart, 300L);
-        int segChars = s.text.trim().length();
-        float st = (s.segStart - line.startTime) + segDur * (ci / Math.max(segChars, 1));
-        return new float[]{st, st + segDur / Math.max(segChars, 1)};
+        float st = (s.segStart - line.startTime) + segDur * ci / (float) segChars;
+        s.charSt[i] = st;
+        s.charEn[i] = st + segDur / (float) segChars;
     }
 
     /** 全局文本 offset 前的非空格字符数 */
@@ -751,12 +852,6 @@ public class TiltLyricView extends View {
         float ramp = duration * 1.2f;
         if (after >= ramp) return 0.25f;
         return 0.25f * (after / ramp);
-    }
-
-    /** 排版风格：倾斜行 italic(真斜体 skew)+宽字距；正体行常规+中字距 */
-    private void applyTextStyle(boolean italic, boolean forDraw) {
-        textPaint.setTextSkewX(italic ? -0.25f : 0f);
-        textPaint.setFakeBoldText(!italic); // 正体 400 / 倾斜 300 视觉近似
     }
 
     private static float clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }

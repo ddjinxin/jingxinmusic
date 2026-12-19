@@ -55,22 +55,14 @@ public class CoverColorExtractor {
      * 从封面 Bitmap 提取双色（降阶→色相映射→主色确认链路）
      */
     public static ColorPair extract(Bitmap bitmap) {
-        if (bitmap == null) {
+        List<List<float[]>> buckets = sampledBuckets(bitmap);
+        if (buckets == null) {
             return new ColorPair(FALLBACK_TOP, FALLBACK_BOTTOM);
         }
 
-        // 1. 降采样到 10x10
-        Bitmap sampled = scaleTo(bitmap, 10, 10);
-        if (sampled == null) {
-            return new ColorPair(FALLBACK_TOP, FALLBACK_BOTTOM);
-        }
-
-        // 2. 色相分桶 + 选色（Algorithm.b + Algorithm.e）
+        // 色相分桶 + 选色（Algorithm.b + Algorithm.e）
         float[] color1HSV = null;
         float[] color2HSV = null;
-
-        List<List<float[]>> buckets = hueBuckets(sampled);
-        if (sampled != bitmap) sampled.recycle();
 
         // 按桶大小降序排列
         List<List<float[]>> sorted = new ArrayList<>(buckets);
@@ -120,6 +112,37 @@ public class CoverColorExtractor {
                 Color.HSVToColor(ALPHA, color1HSV),
                 Color.HSVToColor(ALPHA, color2HSV)
         );
+    }
+
+    /** 降采样 10×10 后做非均匀色相分桶；失败返回 null（extract 与 extractBackdrop 共用） */
+    private static List<List<float[]>> sampledBuckets(Bitmap bitmap) {
+        if (bitmap == null) return null;
+        Bitmap sampled = scaleTo(bitmap, 10, 10);
+        if (sampled == null) return null;
+        List<List<float[]>> buckets = hueBuckets(sampled);
+        if (sampled != bitmap) sampled.recycle();
+        return buckets;
+    }
+
+    /**
+     * 背景皮肤取色（烟雾/极光/星空/月夜/深海）：与双色链同一套分桶，
+     * 但取最大桶内选中像素的原始色相（连续值，不查档位表），
+     * 饱和度取原始 S 线性映射 0.45~0.75（不走 clampSV 收敛，封面间保留区分度；
+     * 皮肤端 ×1.3 钳 0.6~0.85 后：低饱和封面出 0.6、鲜艳封面出 0.85）。
+     * 皮肤消费端只读 H/S，V 为占位。无有效像素（灰封面/全暗封面）返回 -1，
+     * 由各皮肤回落自带性格兜底（星空紫蓝/月夜月光蓝/深海海水色/烟雾极光灰）。
+     */
+    public static int extractBackdrop(Bitmap bitmap) {
+        List<List<float[]>> buckets = sampledBuckets(bitmap);
+        if (buckets == null) return -1;
+        List<float[]> first = null;
+        for (List<float[]> b : buckets) {
+            if (first == null || b.size() > first.size()) first = b;
+        }
+        if (first == null || first.isEmpty()) return -1;
+        float[] pick = findClosest(first);
+        float s = 0.45f + 0.30f * Math.min(Math.max(pick[1], 0f), 1f);
+        return Color.HSVToColor(ALPHA, new float[]{pick[0], s, 0.6f});
     }
 
     /**

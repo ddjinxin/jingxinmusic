@@ -221,7 +221,7 @@ public abstract class BackdropViewBase extends View {
         canvas.setPixels(px, 0, cw, 0, 0, cw, ch);
     }
 
-    /** 换色：旧画布留一份，700ms 缓出 */
+    /** 换色：旧画布留一份，700ms 期间垫底，新画布淡入盖过 */
     private void fadeOld() {
         if (canvas == null) return;
         if (before != null) before.recycle();
@@ -241,10 +241,15 @@ public abstract class BackdropViewBase extends View {
                 before = null;
                 fadeStart = -1;
             } else {
+                // 旧画布全显垫底，新画布按缓入 alpha 淡入盖上去
+                //（原实现把 alpha 加在垫底的旧画布上，又被不透明新画布盖住，过渡不可见）
+                canvas.drawBitmap(before, null, dst, paint);
                 float k = 1f - (float) Math.pow(1f - ms / (float) FADE_MS, 3);
                 paint.setAlpha((int) (255 * k));
-                canvas.drawBitmap(before, null, dst, paint);
+                canvas.drawBitmap(this.canvas, null, dst, paint);
                 paint.setAlpha(255);
+                onOverlay(canvas);
+                return;
             }
         }
         canvas.drawBitmap(this.canvas, null, dst, paint);

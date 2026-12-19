@@ -3,10 +3,15 @@ package com.jingxin.jingxinmusic.view;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Shader;
+import android.os.SystemClock;
 import android.util.AttributeSet;
 import android.view.View;
 
+import com.jingxin.jingxinmusic.util.GlowCap;
 import com.jingxin.jingxinmusic.util.KrcParser;
 
 import java.util.ArrayList;
@@ -29,7 +34,15 @@ import java.util.Random;
  * 末块兜底吃剩余。
  * 语义单元 = CJK 语义词组（时间相邻 <200ms 且组合 ≤5 字贪心粘合，组内保留逐词时间）
  * + 标点向前粘滞（块边界只落语义缝）。
- * 布局缓存 Map（一行一次）+ 下一行预热；密度补偿（全行字素 >40 字号 ×0.8）。
+ *
+ * 性能（帧级化改造，同 TiltLyricView）：
+ * - 进度锚点 + 单调时钟外推（上限 260ms、静默 350ms 判暂停）：词弹入/字素点亮/颜色
+ *   渐变/块与词三态判定全部帧级连续（原吃 200ms 一跳的 positionMs 是台阶跳变根因），
+ *   暂停冻结最后一帧不回跳、停止自刷。
+ * - 块宽/词宽/字素宽/基线随布局缓存一次性预计算，绘制零 measure 零分配；光晕字素用
+ *   drawText 区间重载免建串。
+ * - 引导线横线渐变仅生长/淡入期每帧构建，稳态后缓存 shader + 局部矩阵平移（稳态下仅
+ *   y 随呼吸漂移，x 向几何不变）。
  */
 public class PartitaLyricView extends View {
 
@@ -44,18 +57,30 @@ public class PartitaLyricView extends View {
     private static final float COLUMN_MIN_WIDTH_DP = 60f;
     private static final int MAX_COLUMNS = 4;
 
+    /** 位置外推上限（略大于 200ms 进度节拍，防越位） */
+    private static final float SMOOTH_MAX_MS = 260f;
+    /** tick 静默阈值：超过即视为暂停/拖动，停止外推与自刷 */
+    private static final float STALE_MS = 350f;
+
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint guidePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Random seedRandom = new Random();
 
     private List<KrcParser.LyricLine> lines = Collections.emptyList();
     private int targetIndex = -1;
-    private int positionMs;
     private int colorPrimary = Color.rgb(0xB9, 0xD7, 0xF2);
     private int colorAccent = Color.rgb(0xC9, 0xE4, 0xFF);
 
     private int layoutW, layoutH;
     private float textSizeCurrent;
+    private float densityF;
+
+    // ===== 进度锚点（插值用） =====
+    private long posAnchorMs;
+    private long posAnchorAtUptime;
+    private boolean advancing;
+    /** 上一帧实际渲染的位置：暂停/拖动后冻结在此，避免回跳 */
+    private long holdMs;
 
     // ===== 列/块（一行一次，行种子确定；布局缓存，动画态不缓存） =====
     private static final class Column {
@@ -71,6 +96,16 @@ public class PartitaLyricView extends View {
         float scale;
         float passedRotate;                // ±3° 交替
         long chunkStart, chunkEnd;
+        // 预布局（一次，随布局缓存；均未乘 colFit）
+        float textSize;                     // = textSizeCurrent × scale
+        float textW;                        // 块总宽（词宽之和）
+        float[] wordW;                      // 词宽
+        float[][] glyphW;                   // 逐词逐字素宽
+        float baseline;                     // 垂直居中基线偏移
+        // 稳态横线渐变缓存（生长期不建；mode 变更/换色时重建）
+        LinearGradient guideShader;
+        int guideShaderMode;                // 1=active 2=passed
+        final Matrix shaderM = new Matrix();
         // 运行态（不缓存）
         int state;                          // 0=waiting 1=active 2=passed
         long stateChangeMs;
@@ -89,6 +124,7 @@ public class PartitaLyricView extends View {
 
     private void init() {
         textPaint.setTextAlign(Paint.Align.CENTER);
+        densityF = getResources().getDisplayMetrics().density;
     }
 
     // ===== 对外接口 =====
@@ -97,12 +133,24 @@ public class PartitaLyricView extends View {
         this.lines = (data != null && data.lines != null) ? data.lines : Collections.emptyList();
         this.targetIndex = -1;
         this.columns = new Column[0];
+        this.advancing = false;
+        this.posAnchorMs = 0;
+        this.posAnchorAtUptime = SystemClock.uptimeMillis();
+        this.holdMs = 0;
         layoutCache.clear();
         invalidate();
     }
 
     public void updatePosition(int positionMs) {
-        this.positionMs = positionMs;
+        // 进度锚点：200ms 节拍之间由 onDraw 外推，动画才是帧级连续
+        long now = SystemClock.uptimeMillis();
+        long delta = (long) positionMs - posAnchorMs;
+        advancing = delta > 0 && delta <= (long) STALE_MS;
+        posAnchorMs = positionMs;
+        posAnchorAtUptime = now;
+        // 非正常推进（暂停/拖动/seek）：直接锚定，渲染位置不回跳
+        if (!advancing) holdMs = positionMs;
+
         if (lines.isEmpty()) {
             if (targetIndex != -1) { targetIndex = -1; columns = new Column[0]; }
             return;
@@ -130,12 +178,21 @@ public class PartitaLyricView extends View {
     }
 
     public void setColors(int primary, int accent) {
-        if (primary != 0) colorPrimary = primary;
-        if (accent != 0) colorAccent = accent;
-        invalidate();
+        boolean changed = false;
+        if (primary != 0 && primary != colorPrimary) { colorPrimary = primary; changed = true; }
+        if (accent != 0 && accent != colorAccent) { colorAccent = accent; changed = true; }
+        if (changed) {
+            // 稳态横线渐变缓存里烙了旧色，全部作废待重建
+            for (Column[] cols : layoutCache.values()) {
+                for (Column col : cols) {
+                    for (Chunk c : col.chunks) { c.guideShader = null; c.guideShaderMode = 0; }
+                }
+            }
+            invalidate();
+        }
     }
 
-    // ===== 布局（一行一次 + 缓存） =====
+    // ===== 布局（一行一次 + 缓存 + 预测量） =====
 
     private Column[] getOrBuildLayout(int lineIdx) {
         KrcParser.LyricLine line = lines.get(lineIdx);
@@ -171,8 +228,7 @@ public class PartitaLyricView extends View {
         for (KrcParser.LyricWord w : words) totalGraphemes += w.text.replace(" ", "").trim().length();
         float densityScale = totalGraphemes > 40 ? 0.8f : 1f;
 
-        float density = getResources().getDisplayMetrics().density;
-        float colGapPx = COLUMN_GAP_DP * density;
+        float colGapPx = COLUMN_GAP_DP * densityF;
 
         // 每列可容行数：可用高(65%)/100px（行高 100px 概念）
         int rowsPerColumn = Math.max(1, (int) Math.floor(layoutH * 0.65f / 100f));
@@ -211,7 +267,7 @@ public class PartitaLyricView extends View {
             }
         }
 
-        // ===== Chunk 结构（stagger/scale/时间窗/passedRotate） =====
+        // ===== Chunk 结构（stagger/scale/时间窗/passedRotate + 宽度预测量） =====
         List<Chunk> allChunks = new ArrayList<>();
         for (int r = 0; r < chunkWordLists.size(); r++) {
             List<KrcParser.LyricWord> cw = chunkWordLists.get(r);
@@ -220,7 +276,7 @@ public class PartitaLyricView extends View {
             boolean staggerLeft = r % 2 == 0;
             float magnitude = STAGGER_MIN + seedRandom.nextFloat() * (STAGGER_MAX - STAGGER_MIN);
             ch.x = (staggerLeft ? -1 : 1) * magnitude;   // folia 原值（不收敛）
-            ch.y = (r - (chunkWordLists.size() - 1) / 2f) * 2.5f * density;
+            ch.y = (r - (chunkWordLists.size() - 1) / 2f) * 2.5f * densityF;
             ch.rowIndex = r;
             ch.scale = (0.8f + seedRandom.nextFloat() * 0.9f) * densityScale; // folia 0.8~1.7
             ch.passedRotate = (r % 2 == 0 ? 1 : -1) * PASSED_ROTATE_DEG;
@@ -228,6 +284,24 @@ public class PartitaLyricView extends View {
             KrcParser.LyricWord last = cw.get(cw.size() - 1);
             ch.chunkEnd = last.startTime + last.duration;
             ch.state = 0; ch.stateChangeMs = 0; ch.enterMs = -1L; ch.passedMs = -1L;
+
+            // ===== 宽度预测量（一次，绘制零 measure） =====
+            ch.textSize = textSizeCurrent * ch.scale;
+            textPaint.setTextSize(ch.textSize);
+            ch.wordW = new float[cw.size()];
+            ch.glyphW = new float[cw.size()][];
+            float totalW = 0f;
+            for (int i = 0; i < cw.size(); i++) {
+                String t = cw.get(i).text;
+                ch.wordW[i] = textPaint.measureText(t);
+                totalW += ch.wordW[i];
+                ch.glyphW[i] = new float[t.length()];
+                for (int j = 0; j < t.length(); j++) {
+                    ch.glyphW[i][j] = textPaint.measureText(t, j, j + 1);
+                }
+            }
+            ch.textW = totalW;
+            ch.baseline = baselineFromCenter(ch.textSize);
             allChunks.add(ch);
         }
 
@@ -240,14 +314,13 @@ public class PartitaLyricView extends View {
             while (chunkIdx < allChunks.size()) {
                 Column col = new Column();
                 int count = 0;
-                float maxW = COLUMN_MIN_WIDTH_DP * density;
+                float maxW = COLUMN_MIN_WIDTH_DP * densityF;
                 while (count < rowsPerColumn && chunkIdx < allChunks.size()) {
                     Chunk ch = allChunks.get(chunkIdx);
                     col.chunks.add(ch);
                     count++;
                     chunkIdx++;
-                    float w = measureChunkWidth(ch);
-                    if (w > maxW) maxW = w;
+                    if (ch.textW > maxW) maxW = ch.textW;
                 }
                 col.width = maxW;
                 cols.add(col);
@@ -340,13 +413,14 @@ public class PartitaLyricView extends View {
         return "，。、；！？…·,.!?".indexOf(c) >= 0;
     }
 
-    // ===== 绘制 =====
+    // ===== 绘制（零 measure、零分配） =====
 
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
         layoutW = w; layoutH = h;
         textSizeCurrent = Math.max(16f, w * (w > h ? 0.036f : 0.062f));
+        densityF = getResources().getDisplayMetrics().density;
         layoutCache.clear();
         if (targetIndex >= 0 && targetIndex < lines.size()) columns = buildLayout(targetIndex);
     }
@@ -357,12 +431,17 @@ public class PartitaLyricView extends View {
         if (layoutW <= 0) return;
         if (targetIndex < 0 || targetIndex >= lines.size() || columns.length == 0) return;
 
-        long now = System.currentTimeMillis();
-        float density = getResources().getDisplayMetrics().density;
+        long now = SystemClock.uptimeMillis();
+
+        // 位置插值：200ms 节拍之间按单调时钟外推；tick 静默超阈视为暂停
+        long since = now - posAnchorAtUptime;
+        boolean running = advancing && since <= (long) STALE_MS;
+        if (running) holdMs = posAnchorMs + Math.min(since, (long) SMOOTH_MAX_MS);
+        long renderMs = holdMs;
 
         // 容器呼吸浮动（±14px/7s，同流光 normal 档）
         float phase = (now % 7000L) / 7000f;
-        float breathY = (float) Math.sin(phase * Math.PI * 2) * 14f * density;
+        float breathY = (float) Math.sin(phase * Math.PI * 2) * 14f * densityF;
 
         // 超宽保护：总列宽超屏 → 整体缩放收敛（多列窄屏兜底，folia 有 0.8 密度但有屏宽约束）
         float totalW = 0f;
@@ -383,9 +462,9 @@ public class PartitaLyricView extends View {
                 Chunk ch = col.chunks.get(r);
                 if (ch.words.isEmpty()) continue;
 
-                // 块三态
-                int st = positionMs < ch.chunkStart - LOOKAHEAD_MS ? 0
-                        : positionMs <= Math.max(ch.chunkEnd, ch.chunkStart + 300L) ? 1 : 2;
+                // 块三态（帧级位置）
+                int st = renderMs < ch.chunkStart - LOOKAHEAD_MS ? 0
+                        : renderMs <= Math.max(ch.chunkEnd, ch.chunkStart + 300L) ? 1 : 2;
                 if (st != ch.state) {
                     ch.state = st;
                     ch.stateChangeMs = now;
@@ -425,29 +504,30 @@ public class PartitaLyricView extends View {
 
                 // L 形阶梯引导线（左/右角交替）
                 if (SHOW_GUIDE_LINES) {
-                    drawGuideLine(canvas, ch, colX + xOff * colFit, cy, ch.rowIndex, st, el, alpha, density, colFit);
+                    drawGuideLine(canvas, ch, colX + xOff * colFit, cy, ch.rowIndex, st, el, alpha, colFit);
                 }
 
-                drawChunkWords(canvas, ch, colX + xOff * colFit, cy, alpha, rotate, colFit, now);
+                drawChunkWords(canvas, ch, colX + xOff * colFit, cy, alpha, rotate, colFit, renderMs);
             }
         }
-        postInvalidateOnAnimation();
+        // 只在播放中（位置在走）才自刷，暂停/静止不再空转 60fps
+        if (running) postInvalidateOnAnimation();
     }
 
     private void drawGuideLine(Canvas canvas, Chunk ch, float cx, float cy, int rowIndex,
-                               int st, long el, float alpha, float density, float colFit) {
-        float textW = measureChunkWidth(ch);
+                               int st, long el, float alpha, float colFit) {
         float growT = st == 1 ? Math.min(1f, el / 400f) : 1f;
         float e = 1f - (1f - growT) * (1f - growT);
         boolean guideLeft = rowIndex % 2 == 0;
 
-        float halfW = textW * colFit / 2f;
-        float bottom = cy + textSizeCurrent * ch.scale * colFit * 0.62f;
+        float halfW = ch.textW * colFit / 2f;
+        float bottom = cy + ch.textSize * colFit * 0.62f;
 
         // active 线色 = 块内最长词的染色（关键词色个性化，同 folia getActiveColor 语义）；
         // passed 线 = 0.16 alpha 纯白残痕 + 1dp 细线（比 folia 0.22 更收敛，黑底上像铅笔痕）
         int activeColor = chunkActiveColor(ch);
-        float lineWidth = st == 1 ? 1.2f * density : 1f * density;
+        float lineWidth = st == 1 ? 1.2f * densityF : 1f * densityF;
+        // 渐变恒为左亮右淡（原版 from/to 两分支实际等价，统一之）
         int lineColor = st == 1
                 ? (int) (alpha * 255) << 24 | (activeColor & 0xFFFFFF)
                 : (int) (alpha * 41) << 24 | 0xFFFFFF;
@@ -456,38 +536,46 @@ public class PartitaLyricView extends View {
         guidePaint.setShader(null);
         if (st == 1) {
             guidePaint.setColor(lineColor);
-            guidePaint.setShadowLayer(com.jingxin.jingxinmusic.util.GlowCap.cap(10f * density), 0, 0,
+            guidePaint.setShadowLayer(GlowCap.cap(10f * densityF), 0, 0,
                     (int) (alpha * 69) << 24 | (activeColor & 0xFFFFFF));
         } else {
             guidePaint.setColor(lineColor);
             guidePaint.setShadowLayer(0, 0, 0, 0);
         }
 
-        float densityPx = density;
-        // 竖线（32dp 向上长出）
-        float vLen = 32f * densityPx * e;
-        float vx = guideLeft ? cx - halfW - 8f * densityPx : cx + halfW + 8f * densityPx;
+        // 竖线（32dp 向上长出，纯色）
+        float vLen = 32f * densityF * e;
+        float vx = guideLeft ? cx - halfW - 8f * densityF : cx + halfW + 8f * densityF;
         canvas.drawLine(vx, bottom, vx, bottom - vLen, guidePaint);
 
-        // 横线（块宽+36dp，锚点端亮 → 远端渐隐）：active 用 LinearGradient 流 energy 渐隐，
-        // passed 纯色残痕（渐隐也压一档）
-        float hLen = (textW * colFit + 36f * densityPx) * e;
-        float hy = bottom - 8f * densityPx;
-        if (st == 1) {
-            float hx0 = guideLeft ? vx : vx - hLen;
-            float from = guideLeft ? vx : vx - hLen;
-            float to = guideLeft ? vx + hLen : vx;
-            guidePaint.setShader(new android.graphics.LinearGradient(from, hy, to, hy,
-                    lineColor, ((int) (alpha * 31) << 24) | (activeColor & 0xFFFFFF),
-                    android.graphics.Shader.TileMode.CLAMP));
+        // 横线（块宽+36dp，锚点端亮 → 远端渐隐）：生长/淡入期每帧构建；稳态缓存 shader
+        // + 局部矩阵平移（稳态下仅 y 随呼吸漂移），零分配
+        float hLen = (ch.textW * colFit + 36f * densityF) * e;
+        float hy = bottom - 8f * densityF;
+        float hx0 = guideLeft ? vx : vx - hLen;
+        boolean steady = st == 1 ? (growT >= 1f && alpha >= 1f) : (el >= 400L);
+
+        if (steady) {
+            if (ch.guideShader == null || ch.guideShaderMode != st) {
+                int far = st == 1
+                        ? ((int) (alpha * 31) << 24) | (activeColor & 0xFFFFFF)
+                        : 0x29FFFFFF;
+                ch.guideShader = new LinearGradient(0f, 0f,
+                        ch.textW * colFit + 36f * densityF, 0f,
+                        lineColor, far, Shader.TileMode.CLAMP);
+                ch.guideShaderMode = st;
+            }
+            ch.shaderM.setTranslate(hx0, hy);
+            ch.guideShader.setLocalMatrix(ch.shaderM);
+            guidePaint.setShader(ch.guideShader);
             canvas.drawLine(hx0, hy, hx0 + hLen, hy, guidePaint);
             guidePaint.setShader(null);
         } else {
-            float hx0 = guideLeft ? vx : vx - hLen;
-            float from = guideLeft ? vx : vx - hLen;
-            float to = guideLeft ? vx + hLen : vx;
-            guidePaint.setShader(new android.graphics.LinearGradient(from, hy, to, hy,
-                    lineColor, 0x29FFFFFF, android.graphics.Shader.TileMode.CLAMP));
+            int far = st == 1
+                    ? ((int) (alpha * 31) << 24) | (activeColor & 0xFFFFFF)
+                    : 0x29FFFFFF;
+            guidePaint.setShader(new LinearGradient(hx0, hy, hx0 + hLen, hy,
+                    lineColor, far, Shader.TileMode.CLAMP));
             canvas.drawLine(hx0, hy, hx0 + hLen, hy, guidePaint);
             guidePaint.setShader(null);
         }
@@ -507,69 +595,62 @@ public class PartitaLyricView extends View {
         return colorAccent; // 词染色的钩子位：后续接 wordColoring 词色表时在此分流
     }
 
-    /** 块内词：流光同款三态（弹簧弹入+字素双光晕+passed 余晖），逐词推进 */
+    /** 块内词：流光同款三态（弹簧弹入+字素双光晕+passed 余晖），逐词推进（帧级位置） */
     private void drawChunkWords(Canvas canvas, Chunk ch, float centerX, float cy,
-                                float containerAlpha, float rotate, float colFit, long now) {
-        float size = textSizeCurrent * ch.scale;
-        textPaint.setTextSize(size);
-        float total = 0f;
-        float[] widths = new float[ch.words.size()];
-        for (int i = 0; i < ch.words.size(); i++) {
-            widths[i] = textPaint.measureText(ch.words.get(i).text);
-            total += widths[i];
-        }
-        float x = centerX - total * colFit / 2f;
-        float baselineOffset = baselineFromCenter(size);
+                                float containerAlpha, float rotate, float colFit, long renderMs) {
+        textPaint.setTextSize(ch.textSize);
+        float x = centerX - ch.textW * colFit / 2f;
+        float baselineOffset = ch.baseline;
 
         for (int i = 0; i < ch.words.size(); i++) {
             KrcParser.LyricWord w = ch.words.get(i);
             long wEnd = w.startTime + Math.max(w.duration, 1L);
-            int st = positionMs < w.startTime - LOOKAHEAD_MS ? 0
-                    : positionMs <= Math.max(wEnd, w.startTime + 100L) ? 1 : 2;
-            if (st == 0) { x += widths[i] * colFit; continue; }
+            int st = renderMs < w.startTime - LOOKAHEAD_MS ? 0
+                    : renderMs <= Math.max(wEnd, w.startTime + 100L) ? 1 : 2;
+            if (st == 0) { x += ch.wordW[i] * colFit; continue; }
 
             float alpha, scale;
             int color;
             if (st == 1) {
-                float sp = springProgressMs(positionMs - (w.startTime - LOOKAHEAD_MS));
+                float sp = springProgressMs(renderMs - (w.startTime - LOOKAHEAD_MS));
                 scale = 0.5f + 0.9f * Math.min(1f, sp);
                 alpha = Math.min(1f, Math.max(0.2f, sp * 2f));
                 float dur = Math.max(wEnd - w.startTime, 100L);
                 color = lerpColor(colorPrimary, colorAccent,
-                        Math.min(1f, (positionMs - w.startTime) / dur));
+                        Math.min(1f, (renderMs - w.startTime) / dur));
             } else {
                 scale = 1.16f;
                 alpha = 0.82f;
                 color = colorPrimary;
             }
             int a = (int) (Math.min(1f, alpha * containerAlpha) * 255);
-            if (a <= 2) { x += widths[i] * colFit; continue; }
+            if (a <= 2) { x += ch.wordW[i] * colFit; continue; }
 
-            float wCenterX = x + widths[i] * colFit / 2f;
+            float wCenterX = x + ch.wordW[i] * colFit / 2f;
 
-            // 字素双光晕（active 词：内 0.7α/外 α 逐字正弦点亮）
+            // 字素双光晕（active 词：内 0.7α/外 α 逐字正弦点亮，区间重载免建串）
             if (st == 1 && w.text.length() > 0) {
-                float rInner = com.jingxin.jingxinmusic.util.GlowCap.cap(size * 0.35f),
-                        rOuter = com.jingxin.jingxinmusic.util.GlowCap.cap(size * 0.6f);
+                float rInner = GlowCap.cap(ch.textSize * 0.35f),
+                        rOuter = GlowCap.cap(ch.textSize * 0.6f);
                 long wDur = Math.max(wEnd - w.startTime, 1L);
-                float wx = x;
-                for (int gi = 0; gi < w.text.length(); gi++) {
-                    String gc = String.valueOf(w.text.charAt(gi));
-                    float gw = textPaint.measureText(gc) * colFit;
-                    long gs = w.startTime + wDur * gi / w.text.length();
-                    long ge = w.startTime + wDur * (gi + 1) / w.text.length();
-                    float tt = positionMs <= gs ? 0f
-                            : positionMs >= ge ? 1f : (positionMs - gs) / (float) (ge - gs);
+                int glen = w.text.length();
+                float wx = x;   // 字素游标（不污染词位 x）
+                for (int gi = 0; gi < glen; gi++) {
+                    float gw = ch.glyphW[i][gi] * colFit;
+                    long gsi = w.startTime + wDur * gi / glen;
+                    long gei = w.startTime + wDur * (gi + 1) / glen;
+                    float tt = renderMs <= gsi ? 0f
+                            : renderMs >= gei ? 1f : (renderMs - gsi) / (float) (gei - gsi);
                     float g = (float) Math.sin(tt * Math.PI);
                     if (g > 0.02f) {
                         int ga = (int) (g * a);
                         float gxC = wx + gw / 2f;
                         textPaint.setShadowLayer(rOuter, 0, 0, (ga << 24) | (color & 0xFFFFFF));
                         textPaint.setColor(0x00000000);
-                        canvas.drawText(gc, gxC, cy + baselineOffset, textPaint);
+                        canvas.drawText(w.text, gi, gi + 1, gxC, cy + baselineOffset, textPaint);
                         textPaint.setShadowLayer(rInner, 0, 0,
                                 ((int) (ga * 0.7f) << 24) | (color & 0xFFFFFF));
-                        canvas.drawText(gc, gxC, cy + baselineOffset, textPaint);
+                        canvas.drawText(w.text, gi, gi + 1, gxC, cy + baselineOffset, textPaint);
                     }
                     wx += gw;
                 }
@@ -584,16 +665,8 @@ public class PartitaLyricView extends View {
             canvas.drawText(w.text, wCenterX, cy + baselineOffset, textPaint);
             canvas.restoreToCount(sc);
 
-            x += widths[i] * colFit;
+            x += ch.wordW[i] * colFit;
         }
-    }
-
-    private float measureChunkWidth(Chunk ch) {
-        float size = textSizeCurrent * ch.scale;
-        textPaint.setTextSize(size);
-        float total = 0f;
-        for (KrcParser.LyricWord w : ch.words) total += textPaint.measureText(w.text);
-        return total;
     }
 
     private float baselineFromCenter(float size) {

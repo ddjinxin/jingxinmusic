@@ -734,7 +734,7 @@ public class StandardPageBase extends StagePage {
             v.setPlaying(playing);
             v.setHostResumed(bgHostResumed);
             v.setNight(night);
-            v.setDominant(com.jingxin.jingxinmusic.util.ThemeColors.getDominantColor());
+            v.setDominant(com.jingxin.jingxinmusic.util.ThemeColors.getBackdropDominant());
         }
     }
 
@@ -742,7 +742,7 @@ public class StandardPageBase extends StagePage {
      *  同帧直接读会拿到上一首的色（切歌后背景不换色，旋屏重建才刷新），侧栏刷新同此道理 */
     private void refreshFogTint() {
         for (BackdropViewBase v : backdrops()) {
-            v.post(() -> v.setDominant(com.jingxin.jingxinmusic.util.ThemeColors.getDominantColor()));
+            v.post(() -> v.setDominant(com.jingxin.jingxinmusic.util.ThemeColors.getBackdropDominant()));
         }
     }
 

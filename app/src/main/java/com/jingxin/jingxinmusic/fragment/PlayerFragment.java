@@ -1673,11 +1673,15 @@ public class PlayerFragment extends BaseFloatFragment {
         // 通知 Service 更新 MediaSession metadata（含封面）
         notifyMetadataUpdate();
         // 双色提取（无条件执行：双色广播给独立页随时可切光晕；旧路径仅光晕激活时消费）
-        {
+        // 占位图（品牌耳机图标）例外：其取色不代表任何歌曲，双色/背景主色保持上一首，
+        // 避免无封面歌先闪兜底色再等真封面（封面位图与取色仍交给需显示占位的场景）
+        if (!placeholder) {
             final int token = ++coverColorToken; // 每次取色递增token，回调时校验防竞态
             executor.execute(() -> {
                 try {
                     CoverColorExtractor.ColorPair colors = CoverColorExtractor.extract(bitmap);
+                    // 背景皮肤链：同封面连续取色（仅 H/S），独立存储，不污染首页渐变主色
+                    final int backdropDom = CoverColorExtractor.extractBackdrop(bitmap);
                     // token不匹配说明期间已切歌，丢弃本次结果
                     if (token != coverColorToken) return;
                     // 按封面第二色色相映射出歌词高亮色（固定用深色，不分日夜）
@@ -1687,6 +1691,8 @@ public class PlayerFragment extends BaseFloatFragment {
                         uiHandler.post(() -> {
                             // 主线程再次校验token，确保最终应用的是最新歌曲的颜色
                             if (token != coverColorToken) return;
+                            // 背景皮肤主色先行写入（广播同步链路，观察者同帧即读新值）
+                            ThemeColors.setBackdropDominant(backdropDom);
                             // Hub 双色通道广播（独立页光晕/歌词高亮消费）
                             stateHub.setCoverColors(colors.top, colors.bottom);
                             // 同步静态主色（首页 DynamicBgView 渐变依赖）：
