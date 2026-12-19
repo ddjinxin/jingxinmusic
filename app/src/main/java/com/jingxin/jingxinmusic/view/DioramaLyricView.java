@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.os.SystemClock;
 import android.util.AttributeSet;
 import android.view.Choreographer;
 import android.view.View;
@@ -86,6 +87,13 @@ public class DioramaLyricView extends View {
     private static final float FOV_V_DEG = 55f;
     private static final float WORLD_TEXT_H = 0.85f;   // 行文字世界高度
     private static final float FOG_FAR = 30f;          // 深度雾远平面
+    private static final float TAN_HALF_FOV = (float) Math.tan(Math.toRadians(FOV_V_DEG) / 2);
+
+    // ===== 进度锚点（200ms 节拍之间外推为帧级连续） =====
+    private static final float STALE_MS = 350f;        // 超过即判暂停/拖动
+    private static final float SMOOTH_MAX_MS = 260f;   // 外推上限
+    private static final float MEASURE_SIZE = 100f;    // 字宽基准字号
+    private static final int MOTE_COUNT = 26;          // 每行尘埃数
 
     // ===== 镜头种类（DioramaShotKind） =====
     private static final int SHOT_PUSH_IN = 0, SHOT_PULL_BACK = 1, SHOT_ORBIT = 2, SHOT_TRACK = 3,
@@ -143,6 +151,19 @@ public class DioramaLyricView extends View {
         List<KrcParser.LyricLine> lines = new ArrayList<>();
         List<Frame> frames = new ArrayList<>();
         Vec3 origin = new Vec3();
+        // ===== 行级静态量预计算（进段时一次，逐帧零重算） =====
+        Placement[] placements;
+        int[] shots;
+        int[] shotDirs;
+        float[] lineEndSec;
+        float[] lineWidthAt100;
+        int[][][] wordRanges;       // 每行若干 {start, end, wordIndex}
+        float[][] wordWidthAt100;
+        float[] firstWordStartSec;
+        float[] lastWordEndSec;
+        float[] lifeMul;            // 非当前行确定性衰减系数
+        float[][] motes;            // 每行 MOTE_COUNT×4（r,u,d,phase）
+        float driftPhase;
     }
 
     // ===== 状态 =====
@@ -170,12 +191,35 @@ public class DioramaLyricView extends View {
     private float flightLen = 1f;
     private float arcX, arcY, arcZ; // 本帧弧偏移（渲染层叠加）
 
-    private int positionMs = -1;    private int colorPrimary = Color.rgb(0xE8, 0xEE, 0xF6);
+    private int positionMs = -1;
+    private int colorPrimary = Color.rgb(0xE8, 0xEE, 0xF6);
     private int colorAccent = Color.rgb(0x6E, 0xE8, 0xD8);
     private int fogColor = Color.rgb(2, 4, 10);
 
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint particlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint measurePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    // ===== 进度锚点状态 =====
+    private int posAnchorMs = 0;
+    private long posAnchorUptime = 0L;
+    private boolean advancing = false;
+    private long holdMs = 0L;
+    private int lastPosMs = -1;
+
+    // ===== 每帧复用临时对象（零分配） =====
+    private final Vec3 scratchBase = new Vec3();
+    private final Vec3 scratchPose = new Vec3();
+    private final Vec3 scratchMote = new Vec3();
+    private final float[] offTmp = new float[3];
+    private final float[] driftTmp = new float[4];
+    private final float[] dampTmp = new float[2];
+    private final float[] prA = new float[3];
+    private final float[] prB = new float[3];
+    private final float[] prC = new float[3];
+    private int lastSearchIndex = 0;
+    private boolean camStill = false;
+    private boolean forceDraw = true;
 
     private boolean running = false;
     private long lastFrameNs = -1L;
@@ -187,7 +231,11 @@ public class DioramaLyricView extends View {
             lastFrameNs = frameTimeNanos;
             float dt = Math.min(0.05f, Math.max(0.001f, deltaNs / 1_000_000_000f));
             step(dt);
-            invalidate();
+            // 暂停且相机已收敛：不再自刷（省下整屏重绘），等下一次状态变化
+            if (!camStill || forceDraw) {
+                forceDraw = false;
+                invalidate();
+            }
             Choreographer.getInstance().postFrameCallback(this);
         }
     };
@@ -199,6 +247,7 @@ public class DioramaLyricView extends View {
     }
 
     private void init() {
+        measurePaint.setTextSize(MEASURE_SIZE);
         // 默认硬件加速：UNISOC uis7862a 车机软层位图合成路径失效，镜台歌词整层不显示
         // （同页星空/封面流硬加速层正常，2026-11 用户实测）；文字 setShadowLayer 辉光
         // 硬加速原生支持，无其他软层专属依赖，去软层零视觉差
@@ -223,17 +272,51 @@ public class DioramaLyricView extends View {
         }
         seg.origin.copy(origin);
         buildSegmentFrames(seg);
+        buildSegmentStatic(seg);
         segments.add(seg);
         transitionEpoch++;
+        lastSearchIndex = 0;
+        lastPosMs = -1;
+        posAnchorMs = 0;
+        holdMs = 0L;
+        camInit = false;
+        lookInit = false;
+        forceDraw = true;
         pruneSegments();
         this.songSeed = seed;
         invalidate();
     }
 
-    public void updatePosition(int positionMs) { this.positionMs = positionMs; }
+    public void updatePosition(int positionMs) {
+        // 进度锚点：200ms 节拍之间由渲染侧外推，动画才是帧级连续
+        long now = SystemClock.uptimeMillis();
+        long delta = (long) positionMs - lastPosMs;
+        advancing = lastPosMs >= 0 && delta > 0 && delta <= (long) STALE_MS;
+        lastPosMs = positionMs;
+        posAnchorMs = positionMs;
+        posAnchorUptime = now;
+        // 非正常推进（暂停/拖动/seek）：直接锚定，渲染位置不回跳
+        if (!advancing) holdMs = positionMs;
+        this.positionMs = positionMs;
+    }
 
     public void setAccentColor(int accent) {
-        if (accent != 0) colorAccent = accent;
+        if (accent != 0 && accent != colorAccent) {
+            colorAccent = accent;
+            forceDraw = true;
+            invalidate();
+        }
+    }
+
+    /** 渲染时刻（毫秒）：播放中 = 锚点 + 单调时钟外推；暂停 = 冻结在最后位置 */
+    private long renderNowMs() {
+        long since = SystemClock.uptimeMillis() - posAnchorUptime;
+        if (advancing && since <= (long) STALE_MS) {
+            long ms = posAnchorMs + Math.min(since, (long) SMOOTH_MAX_MS);
+            holdMs = ms;
+            return ms;
+        }
+        return holdMs;
     }
 
     @Override
@@ -241,6 +324,7 @@ public class DioramaLyricView extends View {
         super.onAttachedToWindow();
         running = true;
         lastFrameNs = -1L;
+        forceDraw = true;
         Choreographer.getInstance().postFrameCallback(frameCallback);
     }
 
@@ -272,6 +356,66 @@ public class DioramaLyricView extends View {
     private void buildSegmentFrames(Segment seg) {
         seg.frames.clear();
         buildDioramaPath(seg.frames, Math.max(seg.lines.size(), 1), seg.seed, seg.origin);
+    }
+
+    /**
+     * 行级静态量预计算：摆位/镜头/词区间/字宽/衰减/尘埃表全部一次算好。
+     * 这些量只与段 seed 和行内容有关，原来每帧重算是最大 CPU 浪费。
+     */
+    private void buildSegmentStatic(Segment seg) {
+        int n = seg.lines.size();
+        seg.placements = new Placement[n];
+        seg.shots = new int[n];
+        seg.shotDirs = new int[n];
+        seg.lineEndSec = new float[n];
+        seg.lineWidthAt100 = new float[n];
+        seg.wordRanges = new int[n][][];
+        seg.wordWidthAt100 = new float[n][];
+        seg.firstWordStartSec = new float[n];
+        seg.lastWordEndSec = new float[n];
+        seg.lifeMul = new float[n];
+        seg.motes = new float[n][];
+        seg.driftPhase = hashSeedOf(seg.seed) % 100000L / 100000f * 0.017f;
+        long hSeed = hashSeedOf(seg.seed);
+        for (int i = 0; i < n; i++) {
+            KrcParser.LyricLine line = seg.lines.get(i);
+            Placement pl = new Placement();
+            textPlacement(i, seg.seed, pl);
+            seg.placements[i] = pl;
+            seg.shots[i] = dioramaShot(i, seg.lines, seg.seed, chorusFlags);
+            seg.shotDirs[i] = shotDir(i, seg.seed);
+            seg.lineEndSec[i] = renderEndOf(line);
+            seg.lifeMul[i] = 0.10f + seededUnit(hSeed + i * 3 + 11) * 0.50f;
+
+            String text = line.text != null ? line.text : "";
+            seg.lineWidthAt100[i] = text.isEmpty() ? 0f : measurePaint.measureText(text);
+            int[][] ranges = wordCharRanges(line, text);
+            seg.wordRanges[i] = ranges;
+            float[] wid = new float[ranges.length];
+            for (int r = 0; r < ranges.length; r++) {
+                wid[r] = measurePaint.measureText(text, ranges[r][0], ranges[r][1]);
+            }
+            seg.wordWidthAt100[i] = wid;
+            if (line.words != null && !line.words.isEmpty()) {
+                seg.firstWordStartSec[i] = line.words.get(0).startTime / 1000f;
+                KrcParser.LyricWord last = line.words.get(line.words.size() - 1);
+                seg.lastWordEndSec[i] = (last.startTime + Math.max(last.duration, 0)) / 1000f;
+            } else {
+                seg.firstWordStartSec[i] = Float.MAX_VALUE;
+                seg.lastWordEndSec[i] = -Float.MAX_VALUE;
+            }
+
+            // 走廊尘埃表（静态散点 + 相位，逐帧只叠加 sway）
+            float[] mt = new float[MOTE_COUNT * 4];
+            long base = hashSeedOf(seg.seed + i * 31);
+            for (int k = 0, o = 0; k < MOTE_COUNT; k++, o += 4) {
+                mt[o] = (seededUnit(base + k * 3) - 0.5f) * 22f;
+                mt[o + 1] = (seededUnit(base + k * 3 + 1) - 0.5f) * 9f;
+                mt[o + 2] = (seededUnit(base + k * 3 + 2) - 0.5f) * 16f;
+                mt[o + 3] = seededUnit(base + k) * 6.28f;
+            }
+            seg.motes[i] = mt;
+        }
     }
 
     private void pruneSegments() {
@@ -499,8 +643,8 @@ public class DioramaLyricView extends View {
         return seededUnit(hashSeedOf(seed) + lineIndex * 7 + 3) < 0.5f ? -1 : 1;
     }
 
-    /** smoothDamp（Unity 直译；out[0]=value out[1]=velocity） */
-    private static float[] smoothDamp(float current, float target, float vel, float smoothTime, float dt) {
+    /** smoothDamp（Unity 直译；out[0]=value out[1]=velocity；复用输出数组零分配） */
+    private static void smoothDamp(float current, float target, float vel, float smoothTime, float dt, float[] out) {
         float st = Math.max(0.0001f, smoothTime);
         float omega = 2f / st;
         float x = omega * dt;
@@ -513,7 +657,8 @@ public class DioramaLyricView extends View {
             nvalue = target;
             nv = 0f;
         }
-        return new float[]{nvalue, nv};
+        out[0] = nvalue;
+        out[1] = nv;
     }
 
     private static float clamp01(float v) { return v < 0f ? 0f : v > 1f ? 1f : v; }
@@ -529,12 +674,11 @@ public class DioramaLyricView extends View {
         return c * c * (3f - 2f * c);
     }
 
-    /** 镜头偏移（resolveShotOffset 直译；out[0..2] = right, up, back） */
-    private static float[] resolveShotOffset(int kind, float progress, float wordProgress,
-                                             float hero, float lift, float moveScale,
-                                             int lineIndex, long seed) {
+    /** 镜头偏移（resolveShotOffset 直译；out[0..2] = right, up, back；写入调用方数组零分配） */
+    private static void resolveShotOffset(int kind, float progress, float wordProgress,
+                                          float hero, float lift, float moveScale,
+                                          int dir, float[] out) {
         float e = easeInOut(progress);
-        int dir = shotDir(lineIndex, seed);
         float right = 0f, up = lift, back = hero;
         switch (kind) {
             case SHOT_PUSH_IN:
@@ -612,7 +756,9 @@ public class DioramaLyricView extends View {
                 break;
         }
         float m = moveScale;
-        return new float[]{right * m, lift + (up - lift) * m, hero + (back - hero) * m};
+        out[0] = right * m;
+        out[1] = lift + (up - lift) * m;
+        out[2] = hero + (back - hero) * m;
     }
 
     /** 长停释放（resolveHoldSettle 直译） */
@@ -621,14 +767,12 @@ public class DioramaLyricView extends View {
         return 1f - t * t * (3f - 2f * t);
     }
 
-    /** 漂浮（resolveCameraDrift 直译；out: swayX swayY lift dist） */
-    private static float[] cameraDrift(float time, long seed, float scale) {
-        float ph = hashSeedOf(seed) % 100000L / 100000f * 0.017f;
-        float swayX = (float) (Math.sin(time * 0.11 + ph) * 0.6 + Math.sin(time * 0.047 + ph * 1.7) * 0.4) * SWAY_AMP * scale;
-        float swayY = (float) Math.sin(time * 0.09 + ph * 0.7) * SWAY_AMP * 0.5f * scale;
-        float lift = (float) (Math.sin(time * 0.13 + ph * 1.3) * 0.6 + Math.sin(time * 0.061 + ph * 2.1) * 0.4) * LIFT_AMP * scale;
-        float dist = (float) Math.sin(time * 0.05 + ph * 1.1) * DIST_AMP * scale;
-        return new float[]{swayX, swayY, lift, dist};
+    /** 漂浮（resolveCameraDrift 直译；out: swayX swayY lift dist；相位由段预计算） */
+    private static void cameraDrift(float time, float ph, float scale, float[] out) {
+        out[0] = (float) (Math.sin(time * 0.11 + ph) * 0.6 + Math.sin(time * 0.047 + ph * 1.7) * 0.4) * SWAY_AMP * scale;
+        out[1] = (float) Math.sin(time * 0.09 + ph * 0.7) * SWAY_AMP * 0.5f * scale;
+        out[2] = (float) (Math.sin(time * 0.13 + ph * 1.3) * 0.6 + Math.sin(time * 0.061 + ph * 2.1) * 0.4) * LIFT_AMP * scale;
+        out[3] = (float) Math.sin(time * 0.05 + ph * 1.1) * DIST_AMP * scale;
     }
 
     // ===== 切歌飞行（dioramaTransition 直译） =====
@@ -703,51 +847,53 @@ public class DioramaLyricView extends View {
     private void step(float dt) {
         Segment seg = segments.isEmpty() ? null : segments.get(segments.size() - 1);
         if (seg == null || getWidth() <= 0 || getHeight() <= 0) return;
-        if (seg.lines.isEmpty() || seg.frames.isEmpty()) return;
-        float now = positionMs / 1000f;
-        int w = getWidth(), h = getHeight();
-        float aspect = w / (float) h;
+        int n = seg.lines.size();
+        if (n == 0 || seg.frames.isEmpty()) return;
+        float now = renderNowMs() / 1000f;
+        float aspect = getWidth() / (float) getHeight();
 
-        // 当前行索引（时间线性查找）
-        int lineIndex = 0;
-        for (int i = 0; i < seg.lines.size(); i++) {
-            if (seg.lines.get(i).startTime / 1000f <= now) lineIndex = i;
-            else break;
-        }
-        KrcParser.LyricLine line = seg.lines.get(lineIndex);
+        // 当前行索引（自上次位置前后游走，上一帧位置作锚）
+        List<KrcParser.LyricLine> ls = seg.lines;
+        int lineIndex = lastSearchIndex;
+        if (lineIndex >= n) lineIndex = n - 1;
+        if (lineIndex < 0) lineIndex = 0;
+        while (lineIndex + 1 < n && ls.get(lineIndex + 1).startTime / 1000f <= now) lineIndex++;
+        while (lineIndex > 0 && ls.get(lineIndex).startTime / 1000f > now) lineIndex--;
+        lastSearchIndex = lineIndex;
+
+        KrcParser.LyricLine line = ls.get(lineIndex);
         Frame frame = seg.frames.get(Math.min(lineIndex, seg.frames.size() - 1));
-        float renderEnd = renderEndOf(line);
+        float renderEnd = seg.lineEndSec[lineIndex];
         float start = line.startTime / 1000f;
         float span = renderEnd - start;
         float progress = span > 0 ? clamp01((now - start) / span) : (now >= start ? 1f : 0f);
         int textLen = line.text != null ? line.text.length() : 0;
-        float wordProgressChars = wordProgressOf(line, now, textLen);
-        float wordProgress = textLen > 0 ? clamp01(wordProgressChars / textLen) : 0f;
+        float wordProgress = 0f;
+        if (textLen > 0) wordProgress = clamp01(wordProgressOf(line, now, textLen) / textLen);
 
         float visibleHalf = frameHalfWidth(HERO_DISTANCE, FOV_V_DEG, aspect) * SAFE_FRAME_FRACTION;
         float settle = resolveHoldSettle(now - renderEnd);
 
-        // 摆位 + 读头
-        Placement pl = new Placement();
-        textPlacement(lineIndex, seg.seed, pl);
+        // 摆位 + 读头（摆位为行级预计算）
+        Placement pl = seg.placements[lineIndex];
         float trackWidth = textLen * WORLD_TEXT_H; // 文字世界宽近似（每字≈字高）
         float truck = resolveReadHeadTruck(wordProgress, trackWidth, visibleHalf) * settle;
         float headR = pl.offsetR + truck;
         float headU = pl.offsetU;
-        Vec3 base = new Vec3();
+        Vec3 base = scratchBase;
         base.set(frame.position.x + frame.right.x * headR + frame.up.x * headU,
                 frame.position.y + frame.right.y * headR + frame.up.y * headU,
                 frame.position.z + frame.right.z * headR + frame.up.z * headU);
 
-        // 镜头 + 漂浮 → 位姿
-        int shot = dioramaShot(lineIndex, seg.lines, seg.seed, chorusFlags);
-        float[] off = resolveShotOffset(shot, progress, wordProgress, HERO_DISTANCE, CAMERA_LIFT,
-                MOVE_SCALE * settle, lineIndex, seg.seed);
-        float[] drift = cameraDrift(now, seg.seed, DRIFT_SCALE);
-        float offRight = off[0] + drift[0];
-        float offUp = off[1] + drift[1] + drift[2];
-        float offBack = off[2] + drift[3];
-        Vec3 pose = new Vec3();
+        // 镜头 + 漂浮 → 位姿（镜头/方向为行级预计算）
+        int shot = seg.shots[lineIndex];
+        resolveShotOffset(shot, progress, wordProgress, HERO_DISTANCE, CAMERA_LIFT,
+                MOVE_SCALE * settle, seg.shotDirs[lineIndex], offTmp);
+        cameraDrift(now, seg.driftPhase, DRIFT_SCALE, driftTmp);
+        float offRight = offTmp[0] + driftTmp[0];
+        float offUp = offTmp[1] + driftTmp[1] + driftTmp[2];
+        float offBack = offTmp[2] + driftTmp[3];
+        Vec3 pose = scratchPose;
         pose.set(base.x + frame.right.x * offRight + frame.up.x * offUp - frame.forward.x * offBack,
                 base.y + frame.right.y * offRight + frame.up.y * offUp - frame.forward.y * offBack,
                 base.z + frame.right.z * offRight + frame.up.z * offUp - frame.forward.z * offBack);
@@ -783,6 +929,8 @@ public class DioramaLyricView extends View {
         float bank = swayEnv * TRANSITION_BANK * flightSide;
 
         // SmoothDamp 相机位置（大跳非飞行时 snap）
+        float ox = pos.x, oy = pos.y, oz = pos.z;
+        float olx = look.x, oly = look.y, olz = look.z;
         float posGap = (float) Math.sqrt((pose.x - pos.x) * (pose.x - pos.x)
                 + (pose.y - pos.y) * (pose.y - pos.y)
                 + (pose.z - pos.z) * (pose.z - pos.z));
@@ -792,11 +940,12 @@ public class DioramaLyricView extends View {
             posVel.set(0f, 0f, 0f);
             camInit = true;
         } else {
-            float[] sx = smoothDamp(pos.x, pose.x, posVel.x, followSmooth, dt);
-            float[] sy = smoothDamp(pos.y, pose.y, posVel.y, followSmooth, dt);
-            float[] sz = smoothDamp(pos.z, pose.z, posVel.z, followSmooth, dt);
-            pos.set(sx[0], sy[0], sz[0]);
-            posVel.set(sx[1], sy[1], sz[1]);
+            smoothDamp(pos.x, pose.x, posVel.x, followSmooth, dt, dampTmp);
+            pos.x = dampTmp[0]; posVel.x = dampTmp[1];
+            smoothDamp(pos.y, pose.y, posVel.y, followSmooth, dt, dampTmp);
+            pos.y = dampTmp[0]; posVel.y = dampTmp[1];
+            smoothDamp(pos.z, pose.z, posVel.z, followSmooth, dt, dampTmp);
+            pos.z = dampTmp[0]; posVel.z = dampTmp[1];
         }
         // 弧线视觉偏移（不写回 pos，供渲染层叠加）
         arcX = flightPerp.x * arcMag;
@@ -817,19 +966,25 @@ public class DioramaLyricView extends View {
             lookVel.set(0f, 0f, 0f);
             lookInit = true;
         } else {
-            float[] ax = smoothDamp(look.x, lx, lookVel.x, followSmooth, dt);
-            float[] ay = smoothDamp(look.y, ly, lookVel.y, followSmooth, dt);
-            float[] az = smoothDamp(look.z, lz, lookVel.z, followSmooth, dt);
-            look.set(ax[0], ay[0], az[0]);
-            lookVel.set(ax[1], ay[1], az[1]);
+            smoothDamp(look.x, lx, lookVel.x, followSmooth, dt, dampTmp);
+            look.x = dampTmp[0]; lookVel.x = dampTmp[1];
+            smoothDamp(look.y, ly, lookVel.y, followSmooth, dt, dampTmp);
+            look.y = dampTmp[0]; lookVel.y = dampTmp[1];
+            smoothDamp(look.z, lz, lookVel.z, followSmooth, dt, dampTmp);
+            look.z = dampTmp[0]; lookVel.z = dampTmp[1];
         }
 
         // 对齐权重（回正）：readNeed 平滑升降 × 镜头上限
-        float readNeed = 0f;
         float rampIn = smoothstep01((now - (start - ALIGN_LEAD_IN)) / (ALIGN_LEAD_IN + ALIGN_SETTLE));
         float rampOut = 1f - smoothstep01((now - renderEnd) / ALIGN_RELEASE);
-        readNeed = Math.min(rampIn, rampOut) * ALIGN_CEILING[shot];
+        float readNeed = Math.min(rampIn, rampOut) * ALIGN_CEILING[shot];
         alignWeight += (readNeed - alignWeight) * (1f - (float) Math.exp(-ALIGN_RATE * dt));
+
+        // 相机收敛判定：暂停 + 非飞行 + 位置/朝向/回正都已静止 → 本帧不必重绘
+        float moved = Math.abs(pos.x - ox) + Math.abs(pos.y - oy) + Math.abs(pos.z - oz)
+                + Math.abs(look.x - olx) + Math.abs(look.y - oly) + Math.abs(look.z - olz);
+        camStill = !advancing && !flying && moved < 0.0015f
+                && Math.abs(readNeed - alignWeight) < 0.002f;
 
         // 本帧渲染状态缓存
         renderLineIndex = lineIndex;
@@ -902,13 +1057,13 @@ public class DioramaLyricView extends View {
         if (segments.isEmpty()) return;
         int w = getWidth(), h = getHeight();
         if (w <= 0 || h <= 0) return;
-        float now = positionMs / 1000f;
+        float now = renderNowMs() / 1000f;
         Segment seg = segments.get(segments.size() - 1);
         if (seg.lines.isEmpty() || seg.frames.isEmpty()) return;
 
         // 相机基：位置含飞行弧偏移（与 step 中一致）
         buildCameraBasis(pos.x + arcX, pos.y + arcY, pos.z + arcZ);
-        float f = (h * 0.5f) / (float) Math.tan(Math.toRadians(FOV_V_DEG) / 2);
+        float f = (h * 0.5f) / TAN_HALF_FOV;
 
         // 飞行侧倾（bank）：全画面绕屏幕中心转（视觉层叠加，不进相机态）
         int bankSc = canvas.save();
@@ -934,40 +1089,40 @@ public class DioramaLyricView extends View {
         String text = line.text;
         if (text == null || text.trim().isEmpty()) return;
         Frame frame = seg.frames.get(Math.min(lineIndex, seg.frames.size() - 1));
-        Placement pl = new Placement();
-        textPlacement(lineIndex, seg.seed, pl);
+        Placement pl = seg.placements[lineIndex];
 
         // 文字中心世界点
-        Vec3 center = new Vec3();
-        composeLocal(frame, pl.offsetR, pl.offsetU, 0f, center);
-        float[] pc = new float[3];
-        project(center.x, center.y, center.z, f, pc);
+        composeLocal(frame, pl.offsetR, pl.offsetU, 0f, scratchBase);
+        float[] pc = prA;
+        project(scratchBase.x, scratchBase.y, scratchBase.z, f, pc);
         if (pc[2] < 0f) return;
         float dist = pc[2];
+        float cx = pc[0], cy = pc[1];
 
         // 距离生命
         float life = textLife(dist);
         if (life <= 0.002f) return;
         // 非当前行：确定性随机 10%~60% 错落衰减（同句每次同值，逐行各异）
-        if (!isActiveLine) {
-            life *= 0.10f + seededUnit(hashSeedOf(seg.seed) + lineIndex * 3 + 11) * 0.50f;
-        }
+        if (!isActiveLine) life *= seg.lifeMul[lineIndex];
+
+        int w = getWidth(), h = getHeight();
+        // 屏幕外剔除（中心离画面 1.5 屏以上必不可见，省掉投影/测量/绘制）
+        float margin = Math.max(w, h) * 1.5f;
+        if (cx < -margin || cx > w + margin || cy < -margin || cy > h + margin) return;
 
         // fit scale（resolveFrameFitScale 直译；世界宽 = 字数 × 字高近似）
         float worldW = text.length() * WORLD_TEXT_H * 1.02f;
-        float frameW = 2f * dist * (float) Math.tan(Math.toRadians(FOV_V_DEG) / 2)
-                * (getWidth() / (float) getHeight());
+        float frameW = 2f * dist * TAN_HALF_FOV * (w / (float) h);
         float fit = worldW > 0 && dist > 0 ? Math.min(1f, Math.max(MIN_FIT_SCALE,
                 frameW * TARGET_FRAME_WIDTH_FRACTION / worldW)) : 1f;
 
         // 屏幕角度：行平面 right 方向投影（沿局部 right 平移 1 单位的参考点；
         // atan2 用屏幕坐标 y 向下、顺时针为正，与 canvas.rotate 约定一致）
-        Vec3 tipR = new Vec3();
-        composeLocal(frame, pl.offsetR + 1f, pl.offsetU, 0f, tipR);
-        float[] pt = new float[3];
-        project(tipR.x, tipR.y, tipR.z, f, pt);
+        composeLocal(frame, pl.offsetR + 1f, pl.offsetU, 0f, scratchBase);
+        float[] pt = prB;
+        project(scratchBase.x, scratchBase.y, scratchBase.z, f, pt);
         if (pt[2] < 0f) return;
-        float rawAngle = (float) Math.atan2(pt[1] - pc[1], pt[0] - pc[0]);
+        float rawAngle = (float) Math.atan2(pt[1] - cy, pt[0] - cx);
         // 平面内 roll：+roll 在相机视角为逆时针 → 屏幕顺时针角取负
         float rollScreen = -pl.roll;
         // 对齐：唱到的行按权重回正水平
@@ -975,10 +1130,10 @@ public class DioramaLyricView extends View {
         // yaw 视角缩短（近似透视厚度）
         float yawShrink = (float) Math.cos(pl.yaw);
 
-        // 字号：世界高度 × 投影比例
-        float textPx = WORLD_TEXT_H * pl.scale * fit * f / dist;
-        if (textPx < 2f) return;
-        textPaint.setTextSize(textPx);
+        // 字号：世界高度 × 投影比例；整像素量化，相邻帧命中同一字形缓存（丝滑关键）
+        float rawPx = WORLD_TEXT_H * pl.scale * fit * f / dist;
+        if (rawPx < 2f) return;
+        float textPx = Math.round(rawPx);
 
         // 深度雾（远端融入雾色）
         float fog = clamp01(dist / FOG_FAR);
@@ -986,103 +1141,134 @@ public class DioramaLyricView extends View {
 
         // 词级跟唱染色（resolveGradientEnergy：词唱过染 accent，hold 0.35s 后 1.8s 衰减）
         if (line.words != null && !line.words.isEmpty()) {
-            drawWordsByTiming(canvas, line, text, pc[0], pc[1], textPx, screenAngle,
-                    yawShrink, baseColor, life, now, lineIndex, seg);
+            drawWordsByTiming(canvas, seg, lineIndex, line, text, cx, cy, textPx, screenAngle,
+                    yawShrink, baseColor, life, now);
         } else {
             // LRC 整行均匀高亮
             float start = line.startTime / 1000f;
-            float p = clamp01((now - start) / Math.max(renderEndOf(line) - start, 0.18f));
+            float p = clamp01((now - start) / Math.max(seg.lineEndSec[lineIndex] - start, 0.18f));
             int c = mixRGB(baseColor, colorAccent, p);
-            drawRotatedText(canvas, text, pc[0], pc[1], screenAngle, withAlpha(c, life));
+            drawRotatedText(canvas, seg, lineIndex, text, cx, cy, textPx, screenAngle, withAlpha(c, life));
         }
     }
 
-    /** KRC 词时间驱动逐词染色绘制 */
-    private void drawWordsByTiming(Canvas canvas, KrcParser.LyricLine line, String text,
-                                   float cx, float cy, float textPx, float angle, float yawShrink,
-                                   int baseColor, float life, float now, int lineIndex, Segment seg) {
+    /** 词能量（resolveGradientEnergy：唱前 0 / 唱中渐亮 / hold 0.35s / 拖尾 1.8s 衰减） */
+    private static float wordEnergy(KrcParser.LyricWord word, float now) {
+        float wStart = word.startTime / 1000f;
+        float wEnd = wStart + Math.max(0.001f, word.duration / 1000f);
+        if (now <= wStart) return 0f;
+        if (now < wEnd) return smoothstep01(clamp01((now - wStart) / Math.max(wEnd - wStart, 0.001f)));
+        float since = now - wEnd;
+        if (since <= GRADIENT_HOLD_SECONDS) return 1f;
+        return 1f - smoothstep01(clamp01((since - GRADIENT_HOLD_SECONDS) / GRADIENT_TRAIL_SECONDS));
+    }
+
+    /** KRC 词时间驱动逐词染色绘制（零分配；静默词合批；整行静默走单次绘制） */
+    private void drawWordsByTiming(Canvas canvas, Segment seg, int lineIndex, KrcParser.LyricLine line,
+                                   String text, float cx, float cy, float textPx, float angle,
+                                   float yawShrink, int baseColor, float life, float now) {
         int sc = canvas.save();
         canvas.translate(cx, cy);
         canvas.rotate((float) Math.toDegrees(angle));
 
-        float fontScalePx = textPx * yawShrink;
-        textPaint.setTextSize(fontScalePx);
-        float textW = textPaint.measureText(text);
+        float fontPx = Math.round(textPx * yawShrink);
+        if (fontPx < 2f) fontPx = 2f;
+        textPaint.setTextSize(fontPx);
+        float wScale = fontPx / MEASURE_SIZE;
+        float textW = seg.lineWidthAt100[lineIndex] * wScale;
         float x = -textW * 0.5f;
 
-        // 词区间（含尾随空白并入）
-        List<int[]> ranges = wordCharRanges(line, text);
-        int cursor = 0;
-        for (int ri = 0; ri < ranges.size(); ri++) {
-            int[] rg = ranges.get(ri);
-            KrcParser.LyricWord word = line.words.get(ri);
-            float segW = textPaint.measureText(text, rg[0], rg[1]);
-            float wStart = word.startTime / 1000f;
-            float wEnd = wStart + Math.max(0.001f, word.duration / 1000f);
-            // 渐变跟唱 energy
-            float energy;
-            if (now <= wStart) energy = 0f;
-            else if (now < wEnd) energy = smoothstep01(clamp01((now - wStart) / Math.max(wEnd - wStart, 0.001f)));
-            else {
-                float since = now - wEnd;
-                if (since <= GRADIENT_HOLD_SECONDS) energy = 1f;
-                else energy = 1f - smoothstep01(clamp01((since - GRADIENT_HOLD_SECONDS) / GRADIENT_TRAIL_SECONDS));
-            }
-            int c = mixRGB(baseColor, mixRGB(colorAccent, baseColor, 0.15f), energy);
-            // 当前词微辉光
-            if (energy > 0.01f) {
-                textPaint.setShadowLayer(com.jingxin.jingxinmusic.util.GlowCap.cap(textPx * 0.22f * energy), 0, 0,
-                        withAlpha(colorAccent, 0.5f * energy * life));
-            } else {
-                textPaint.setShadowLayer(0, 0, 0, 0);
-            }
-            textPaint.setColor(withAlpha(c, life));
-            canvas.drawText(text, rg[0], rg[1], x, 0f, textPaint);
-            x += segW;
-            cursor = rg[1];
-        }
-        // 词区间未覆盖的尾部（防御）
-        if (cursor < text.length()) {
+        // 全词能量都为 0（未开始 / 拖尾已尽）：整行一次画完，视觉等价
+        if (now <= seg.firstWordStartSec[lineIndex]
+                || now > seg.lastWordEndSec[lineIndex] + GRADIENT_HOLD_SECONDS + GRADIENT_TRAIL_SECONDS) {
             textPaint.setShadowLayer(0, 0, 0, 0);
             textPaint.setColor(withAlpha(baseColor, life));
-            canvas.drawText(text, cursor, text.length(), x, 0f, textPaint);
+            canvas.drawText(text, x, 0f, textPaint);
+            canvas.restoreToCount(sc);
+            return;
+        }
+
+        int[][] ranges = seg.wordRanges[lineIndex];
+        float[] widths = seg.wordWidthAt100[lineIndex];
+        List<KrcParser.LyricWord> words = line.words;
+        int batchFrom = -1;
+        float batchX = 0f;
+        int covered = 0;
+        for (int ri = 0; ri < ranges.length; ri++) {
+            int[] rg = ranges[ri];
+            float energy = wordEnergy(words.get(rg[2]), now);
+            if (energy <= 0.002f) {
+                // 静默词并批：下一个亮点前一次画掉
+                if (batchFrom < 0) { batchFrom = rg[0]; batchX = x; }
+            } else {
+                if (batchFrom >= 0) {
+                    textPaint.setShadowLayer(0, 0, 0, 0);
+                    textPaint.setColor(withAlpha(baseColor, life));
+                    canvas.drawText(text, batchFrom, rg[0], batchX, 0f, textPaint);
+                    batchFrom = -1;
+                }
+                float radius = Math.round(textPx * 0.22f * energy);
+                if (radius > 0.5f) {
+                    textPaint.setShadowLayer(com.jingxin.jingxinmusic.util.GlowCap.cap(radius), 0, 0,
+                            withAlpha(colorAccent, 0.5f * energy * life));
+                } else {
+                    textPaint.setShadowLayer(0, 0, 0, 0);
+                }
+                int c = mixRGB(baseColor, mixRGB(colorAccent, baseColor, 0.15f), energy);
+                textPaint.setColor(withAlpha(c, life));
+                canvas.drawText(text, rg[0], rg[1], x, 0f, textPaint);
+            }
+            covered = rg[1];
+            x += widths[ri] * wScale;
+        }
+        if (batchFrom >= 0) {
+            textPaint.setShadowLayer(0, 0, 0, 0);
+            textPaint.setColor(withAlpha(baseColor, life));
+            canvas.drawText(text, batchFrom, text.length(), batchX, 0f, textPaint);
+        } else if (covered < text.length()) {
+            // 词区间未覆盖的尾部（防御）
+            textPaint.setShadowLayer(0, 0, 0, 0);
+            textPaint.setColor(withAlpha(baseColor, life));
+            canvas.drawText(text, covered, text.length(), x, 0f, textPaint);
         }
         textPaint.setShadowLayer(0, 0, 0, 0);
         canvas.restoreToCount(sc);
     }
 
-    private void drawRotatedText(Canvas canvas, String text, float cx, float cy,
-                                 float angle, int color) {
+    private void drawRotatedText(Canvas canvas, Segment seg, int lineIndex, String text, float cx, float cy,
+                                 float textPx, float angle, int color) {
         int sc = canvas.save();
         canvas.translate(cx, cy);
         canvas.rotate((float) Math.toDegrees(angle));
         textPaint.setShadowLayer(0, 0, 0, 0);
         textPaint.setColor(color);
-        float tw = textPaint.measureText(text);
+        textPaint.setTextSize(textPx);
+        float tw = seg.lineWidthAt100[lineIndex] * (textPx / MEASURE_SIZE);
         canvas.drawText(text, -tw * 0.5f, 0f, textPaint);
         canvas.restoreToCount(sc);
     }
 
-    private static List<int[]> wordCharRanges(KrcParser.LyricLine line, String text) {
-        List<int[]> ranges = new ArrayList<>();
+    /** 词字符区间（建段期一次）：{start, end, wordIndex}，尾随空白并入 */
+    private static int[][] wordCharRanges(KrcParser.LyricLine line, String text) {
         int n = text.length();
         int cursor = 0;
+        List<int[]> out = new ArrayList<>();
         List<KrcParser.LyricWord> words = line.words;
         if (words == null) {
-            ranges.add(new int[]{0, n});
-            return ranges;
+            out.add(new int[]{0, n, 0});
+            return out.toArray(new int[0][]);
         }
-        for (KrcParser.LyricWord w : words) {
-            String wt = w.text != null ? w.text : "";
+        for (int wi = 0; wi < words.size(); wi++) {
+            String wt = words.get(wi).text != null ? words.get(wi).text : "";
             if (wt.isEmpty()) continue;
             int start = Math.min(cursor, n);
             int end = Math.min(start + wt.length(), n);
             while (end < n && Character.isWhitespace(text.charAt(end))) end++;
-            if (end > start) ranges.add(new int[]{start, end});
-            cursor = end;
+            if (end > start) out.add(new int[]{start, end, wi});
+            cursor = Math.max(cursor, end);
         }
-        if (ranges.isEmpty()) ranges.add(new int[]{0, Math.max(0, n)});
-        return ranges;
+        if (out.isEmpty()) out.add(new int[]{0, Math.max(0, n), 0});
+        return out.toArray(new int[0][]);
     }
 
     /** 角度插值（走最短弧） */
@@ -1091,31 +1277,28 @@ public class DioramaLyricView extends View {
         return a + d * clamp01(t);
     }
 
-    /** 走廊尘埃（background mote 降级：当前行 frame 前后 ±3 行 seeded 散点） */
+    /** 走廊尘埃（background mote 降级：当前行 frame 前后 ±3 行预计算散点 + 慢漂移） */
     private void drawMotes(Canvas canvas, Segment seg, float f, float now) {
         int cur = Math.max(0, renderLineIndex);
-        for (int li = Math.max(0, cur - 2); li <= Math.min(seg.frames.size() - 1, cur + 3); li++) {
+        int from = Math.max(0, cur - 2);
+        int to = Math.min(seg.frames.size() - 1, cur + 3);
+        float fadeSpan = TEXT_FADE_IN_END - 26f;
+        for (int li = from; li <= to; li++) {
+            float[] mt = seg.motes[li];
+            if (mt == null) continue;
             Frame fr = seg.frames.get(li);
-            long base = hashSeedOf(seg.seed + li * 31);
-            int count = 26;
-            for (int i = 0; i < count; i++) {
-                float r = (seededUnit(base + i * 3) - 0.5f) * 22f;      // 环向 ±11
-                float u = (seededUnit(base + i * 3 + 1) - 0.5f) * 9f;   // 径向 ±4.5
-                float d = (seededUnit(base + i * 3 + 2) - 0.5f) * 16f;  // 深度 ±8
+            for (int i = 0, o = 0; i < MOTE_COUNT; i++, o += 4) {
                 // 慢漂移
-                float sway = (float) Math.sin(now * 0.31 + seededUnit(base + i) * 6.28f) * 0.22f;
-                Vec3 p = new Vec3();
-                composeLocal(fr, r + sway, u + sway * 0.4f, d, p);
-                float[] pr = new float[3];
-                project(p.x, p.y, p.z, f, pr);
+                float sway = (float) Math.sin(now * 0.31f + mt[o + 3]) * 0.22f;
+                composeLocal(fr, mt[o] + sway, mt[o + 1] + sway * 0.4f, mt[o + 2], scratchMote);
+                float[] pr = prC;
+                project(scratchMote.x, scratchMote.y, scratchMote.z, f, pr);
                 if (pr[2] < 0.1f || pr[2] > TEXT_FADE_IN_END) continue;
-                float life = clamp01((TEXT_FADE_IN_END - pr[2]) / (TEXT_FADE_IN_END - 26f))
+                float life = clamp01((TEXT_FADE_IN_END - pr[2]) / fadeSpan)
                         * clamp01((pr[2] - 0.5f) / 1.2f);
                 if (life <= 0.01f) continue;
-                float size = clamp01(1f - pr[2] / TEXT_FADE_IN_END) * 2.4f + 0.4f;
                 float fog = clamp01(pr[2] / FOG_FAR);
-                int c = withAlpha(mixRGB(colorPrimary, fogColor, fog * 0.85f), life * 0.5f);
-                particlePaint.setColor(c);
+                particlePaint.setColor(withAlpha(mixRGB(colorPrimary, fogColor, fog * 0.85f), life * 0.5f));
                 canvas.drawPoint(pr[0], pr[1], particlePaint);
             }
         }
