@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.os.SystemClock;
 import android.util.AttributeSet;
 import android.view.Choreographer;
 import android.view.View;
@@ -46,8 +47,16 @@ import java.util.List;
  *    fume 原版 disableGeometricBackground=true（几何背景默认关）
  *
  * Android 化：pretext 测量 → measureText（字号级缓存前缀宽）；字素 splitGraphemes
- * → BreakIterator 字素簇；fumeLiveRaster 离屏位图缓存 ≈ 软件层全量重绘+块级视口剔除
- * （+180px overscan）；渲染合批对齐 fumeCanvasText segments。
+ *  → BreakIterator 字素簇；fumeLiveRaster 离屏位图缓存 ≈ 软件层全量重绘+块级视口剔除
+ *  （+180px overscan）；渲染合批对齐 fumeCanvasText segments。
+ *
+ * 性能约定（v2，与倾诉/云阶同族）:
+ * - 位置插值：进度节拍 200ms（PlayerStateHub），step/onDraw 按锚点 + 单调时钟外推，
+ *   动画跑到帧级；静默超 STALE_MS 视为暂停，冻结最后帧不回跳；仅播放中自刷。
+ * - 布局期预计算：词时间窗表 winTable、dim 淡化、passCutoff/lineEnd/色尾时长、印章
+ *   窗口参数、前缀宽引用全部静态量在 layOutArticle 算好存 Block，onDraw 只算术零分配。
+ * - 终态块短路：整块未唱(waiting)/唱完(settled) 按渲染行一笔合批，仅激活中/尾迹中
+ *   的块走逐字素状态机（屏上同时通常仅 1~2 块）。
  */
 public class FumeLyricView extends View {
 
@@ -56,6 +65,12 @@ public class FumeLyricView extends View {
     private static final int OVERVIEW_SOURCE = -2;
     private static final float TELEPORT_SCREENS = 2.75f;
 
+    // ===== 动画节拍（位置插值）=====
+    /** 位置外推上限（略大于 200ms 进度节拍，防越位） */
+    private static final float SMOOTH_MAX_MS = 260f;
+    /** tick 静默阈值：超过即视为暂停/拖动，停止外推 */
+    private static final long STALE_MS = 350L;
+
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
@@ -63,6 +78,18 @@ public class FumeLyricView extends View {
     private boolean[] chorusFlags = new boolean[0];
     private int targetIndex = -2;
     private float positionMs;
+
+    // ===== 进度锚点（插值用，200ms 节拍间由单调时钟外推）=====
+    private long posAnchorMs;
+    private long posAnchorAtUptime;
+    private boolean advancing;
+    /** 上一帧实际渲染的位置：暂停/拖动后冻结在此，避免回跳 */
+    private long holdMs;
+
+    /** 本帧渲染时间（秒，已外推）：step 与 onDraw 共用同一时间轴 */
+    private float timeSec;
+    /** 是否处于播放推进状态（决定是否继续自刷帧） */
+    private boolean playing;
 
     private int colorPrimary = Color.rgb(0xE8, 0xEE, 0xF6);
     private int colorAccent = Color.rgb(0x6E, 0xE8, 0xD8);
@@ -129,6 +156,19 @@ public class FumeLyricView extends View {
         LineMeasures measures;
         int[] renderLineOfCluster;        // 簇 → 渲染行索引（合批/相机用）
         List<RenderLine> renderLines = new ArrayList<>();
+
+        // ===== 布局期预计算的静态量（与帧无关）=====
+        float[] widthsRef;               // 字号级前缀宽（布局后字号恒定，免每帧 HashMap 装箱）
+        float[] winTable;                // [g*4]={wStart,wEnd,glyphStart,glyphEnd}，无词 null
+        float dim;                       // 非焦点块淡化系数（确定性随机，恒定）
+        float startSec, lineEndSec, passCutoffSec, lineDurationSec, colorTrailSec;
+        boolean chorus;
+        boolean cjk;                    // 整行是否含 CJK（基线偏移用）
+        float wakeTimeSec, settleTimeSec; // 终态短路时刻（整块 waiting/settled）
+        float glyphX[];                  // 簇 g 的绘制 x（世界坐标）— 印章/动态字素共用
+        float glyphY[];                  // 簇 g 的绘制基线 y（世界坐标）
+        float stampLead[];               // 簇 g 的印章前导（activationLead）
+        float stampRelease[];            // 簇 g 的印章释放（release）
     }
 
     private static final class RenderLine {
@@ -155,18 +195,27 @@ public class FumeLyricView extends View {
     private boolean camInitialized = false;
 
     private boolean running = false;
+    private boolean frameScheduled = false;
     private long lastFrameNs = -1L;
 
     private final Choreographer.FrameCallback frameCallback = new Choreographer.FrameCallback() {
         @Override
         public void doFrame(long frameTimeNanos) {
             if (!running) return;
+            frameScheduled = false;
             long deltaNs = lastFrameNs < 0 ? 0 : frameTimeNanos - lastFrameNs;
             lastFrameNs = frameTimeNanos;
             float dt = Math.min(0.05f, deltaNs / 1_000_000_000f);
+            timeSec = renderTimeSec();
             step(dt, frameTimeNanos);
             invalidate();
-            Choreographer.getInstance().postFrameCallback(this);
+            // 仅播放中（位置在走）才自刷；暂停/拖动冻结最后帧，不再 60fps 空转
+            if (playing && running) {
+                frameScheduled = true;
+                Choreographer.getInstance().postFrameCallback(this);
+            } else {
+                lastFrameNs = -1L;
+            }
         }
     };
 
@@ -191,10 +240,32 @@ public class FumeLyricView extends View {
         measuresCache.clear();
         layoutDirty = true;
         camInitialized = false;
+        // 换歌：进度锚点作废，等下一次 updatePosition 重新锚定
+        advancing = false;
+        holdMs = (long) positionMs;
+        posAnchorAtUptime = SystemClock.uptimeMillis();
+        if (running && !frameScheduled) {
+            frameScheduled = true;
+            Choreographer.getInstance().postFrameCallback(frameCallback);
+        }
         invalidate();
     }
 
-    public void updatePosition(int positionMs) { this.positionMs = positionMs; }
+    public void updatePosition(int positionMs) {
+        this.positionMs = positionMs;
+        // 进度锚点：200ms 节拍之间由单调时钟外推，相机/字素动画才是帧级连续
+        long now = SystemClock.uptimeMillis();
+        long delta = (long) positionMs - posAnchorMs;
+        boolean normal = delta > 0 && delta <= STALE_MS;
+        if (!normal) holdMs = positionMs;   // 暂停/拖动/seek：直接锚定，渲染位置不回跳
+        advancing = normal;
+        posAnchorMs = positionMs;
+        posAnchorAtUptime = now;
+        if (running && !frameScheduled) {
+            frameScheduled = true;
+            Choreographer.getInstance().postFrameCallback(frameCallback);
+        }
+    }
 
     public void setColors(int primary, int accent) {
         if (primary != 0) colorPrimary = primary;
@@ -225,6 +296,16 @@ public class FumeLyricView extends View {
         running = true;
         lastFrameNs = -1L;
         Choreographer.getInstance().postFrameCallback(frameCallback);
+    }
+
+    /** 本帧渲染时间（秒）：播放中按锚点外推，否则冻结在 holdMs */
+    private float renderTimeSec() {
+        long since = SystemClock.uptimeMillis() - posAnchorAtUptime;
+        if (advancing && since <= STALE_MS) {
+            holdMs = posAnchorMs + Math.min(since, (long) SMOOTH_MAX_MS);
+        }
+        playing = advancing && since <= STALE_MS;
+        return holdMs / 1000f;
     }
 
     @Override
@@ -488,6 +569,8 @@ public class FumeLyricView extends View {
                 block.y = columnHeights[target];
                 columnHeights[target] = min + block.height + blockGap;
             }
+            // 布局期预计算：词时间窗/字素坐标/淡化/印章窗口/终态时刻（onDraw 零分配）
+            precomputeBlockStatics(block, w);
             a.blocks.add(block);
         }
 
@@ -512,6 +595,111 @@ public class FumeLyricView extends View {
         float centered = Math.abs(index - total / 2f) / Math.max(total, 1);
         float random = seeded(line.text + ":" + index);
         return shortEnough && centered < 0.72f && ((index + 1) % 6 == 0 || random > 0.965f);
+    }
+
+    /** 布局期预计算块静态量（与帧无关）：词时间窗 winTable、字素绘制坐标、dim 淡化、
+     *  印章窗口、终态短路时刻（wakeTime=首个词起唱，settleTime=全部字素色尾完成，
+     *  保证此后印章/行辉光也不再产生新视觉） */
+    private void precomputeBlockStatics(Block block, float[] w) {
+        KrcParser.LyricLine line = block.line;
+        LineMeasures m = block.measures;
+        int total = m.clusters.length;
+        int n = Math.max(total, 1);
+        int li = block.sourceLineIndex;
+
+        float startSec = line.startTime / 1000f;
+        float lineEndSec = (line.startTime + Math.max(line.duration, 1)) / 1000f;
+        float nextStartSec = li + 1 < lines.size()
+                ? lines.get(li + 1).startTime / 1000f : Float.POSITIVE_INFINITY;
+        float passCutoffSec = Math.min(lineEndSec, nextStartSec);
+        float lineDurationSec = Math.max(lineEndSec - startSec, 0.18f);
+        float colorTrailSec = clamp(lineDurationSec * (block.hero ? 0.42f : 0.52f), 0.45f, 1.45f);
+
+        block.widthsRef = w;
+        block.chorus = li >= 0 && li < chorusFlags.length && chorusFlags[li];
+        block.cjk = isCJKText(m.text);
+        block.dim = 0.20f + seeded((line.text != null ? line.text : "") + ":" + li) * 0.30f;
+        block.startSec = startSec;
+        block.lineEndSec = lineEndSec;
+        block.passCutoffSec = passCutoffSec;
+        block.lineDurationSec = lineDurationSec;
+        block.colorTrailSec = colorTrailSec;
+
+        // 词时间窗表 [g*4]={wStart,wEnd,glyphStart,glyphEnd}
+        int[][] ranges = m.wordRanges;
+        block.winTable = null;
+        if (ranges != null && ranges.length > 0 && total > 0) {
+            block.winTable = new float[total * 4];
+            for (int r = 0; r < ranges.length; r++) {
+                int wi = m.wordSourceIdx[r];
+                if (wi < 0 || wi >= line.words.size()) continue;
+                int s = ranges[r][0], e = ranges[r][1];
+                if (s >= total) continue;
+                KrcParser.LyricWord word = line.words.get(wi);
+                float wStart = word.startTime / 1000f;
+                float wDur = Math.max(0.001f, word.duration / 1000f);
+                int len = Math.max(1, e - s);
+                float unit = wDur / len;
+                for (int g = s; g < e && g < total; g++) {
+                    block.winTable[g * 4] = wStart;
+                    block.winTable[g * 4 + 1] = wStart + wDur;
+                    block.winTable[g * 4 + 2] = wStart + (g - s) * unit;
+                    block.winTable[g * 4 + 3] = wStart + (g - s + 1) * unit;
+                }
+            }
+        }
+
+        // 字素绘制坐标（世界坐标基线）+ 印章窗口
+        block.glyphX = new float[n];
+        block.glyphY = new float[n];
+        block.stampLead = new float[n];
+        block.stampRelease = new float[n];
+        int[] rlOf = block.renderLineOfCluster;
+        float baselineOffset = block.lineHeight * (block.cjk ? 0.52f : 0.5f);
+        for (int g = 0; g < total; g++) {
+            int ri = rlOf != null && g < rlOf.length ? rlOf[g] : 0;
+            if (ri < 0 || ri >= block.renderLines.size()) ri = block.renderLines.size() - 1;
+            RenderLine rl = block.renderLines.get(ri);
+            block.glyphX[g] = block.x + rl.left + (w[g] - w[rl.startGlyph]);
+            block.glyphY[g] = block.y + rl.top + baselineOffset;
+        }
+        if (block.winTable != null) {
+            for (int r = 0; r < ranges.length; r++) {
+                int wi = m.wordSourceIdx[r];
+                if (wi < 0 || wi >= line.words.size()) continue;
+                int s = ranges[r][0], e = ranges[r][1];
+                if (s >= total) continue;
+                float wDur = Math.max(block.winTable[s * 4 + 1] - block.winTable[s * 4], 0.08f);
+                int len = Math.max(1, e - s);
+                float glyphWindowDur = Math.max(wDur / len, 0.04f);
+                float lead = clamp(Math.min(glyphWindowDur * 0.86f, lineDurationSec * 0.16f),
+                        0.055f, block.hero ? 0.2f : 0.16f);
+                for (int g = s; g < e && g < total; g++) {
+                    block.stampLead[g] = lead;
+                    block.stampRelease[g] = lead * 0.42f;
+                }
+            }
+        }
+
+        // 终态短路时刻：整块 waiting（time < wakeTime）/ 整块 settled（time >= settleTime）
+        block.wakeTimeSec = Float.POSITIVE_INFINITY;
+        block.settleTimeSec = Float.NEGATIVE_INFINITY;
+        if (total == 0) {
+            block.wakeTimeSec = 0f;
+            block.settleTimeSec = 0f;
+        } else if (block.winTable != null) {
+            for (int g = 0; g < total; g++) {
+                block.wakeTimeSec = Math.min(block.wakeTimeSec, block.winTable[g * 4]);
+                float glyphStart = block.winTable[g * 4 + 2];
+                float glyphDur = Math.max(block.winTable[g * 4 + 3] - glyphStart, 0.001f);
+                float trailStart = glyphStart + glyphDur * 0.18f;
+                block.settleTimeSec = Math.max(block.settleTimeSec,
+                        Math.min(trailStart + colorTrailSec, passCutoffSec));
+            }
+        } else {
+            block.wakeTimeSec = startSec;
+            block.settleTimeSec = passCutoffSec;
+        }
     }
 
     private int chooseFallbackHero(List<KrcParser.LyricLine> renderable) {
@@ -694,7 +882,7 @@ public class FumeLyricView extends View {
         if (layoutDirty) buildArticle();
         if (article == null || article.blocks.isEmpty()) return;
 
-        float time = positionMs / 1000f;
+        float time = timeSec;
         float now = frameNs / 1_000_000f;
 
         // 当前行
@@ -1125,7 +1313,8 @@ public class FumeLyricView extends View {
         }
         int w = getWidth(), h = getHeight();
         if (w <= 0 || h <= 0) return;
-        float time = positionMs / 1000f;
+        timeSec = renderTimeSec();
+        float time = timeSec;
 
         // 背景由页面级星空底层提供，本视图纯内容层 translucent
         float viewportCX = w * 0.5f, viewportCY = h * 0.5f;
@@ -1136,8 +1325,7 @@ public class FumeLyricView extends View {
         canvas.scale(screenScale, screenScale);
         canvas.translate(-cam.x, -cam.y);
 
-        float[] glowBases = resolveGlowBases();
-        float activeGlowBoost = glowBases[0], passedGlowBase = glowBases[1];
+        float activeGlowBoost = GLOW_ACTIVE_BOOST, passedGlowBase = GLOW_PASSED_BASE;
         float margin = 32f / screenScale;
         float visLeft = cam.x - viewportCX / screenScale - margin;
         float visTop = cam.y - viewportCY / screenScale - margin;
@@ -1162,20 +1350,19 @@ public class FumeLyricView extends View {
      *  非焦点块整体乘淡化系数（确定性随机 20%~50%，当前句满亮突出） */
     private void drawBlock(Canvas canvas, Block block, float time, float activeGlowBoost, float passedGlowBase,
                            boolean isFocus) {
-        KrcParser.LyricLine line = block.line;
         LineMeasures m = block.measures;
-        int li = block.sourceLineIndex;
-        boolean isChorus = li >= 0 && li < chorusFlags.length && chorusFlags[li];
-        float start = line.startTime / 1000f;
-        float lineEnd = lastRenderEnd(block);
-        float nextStart = li + 1 < lines.size() ? lines.get(li + 1).startTime / 1000f : Float.POSITIVE_INFINITY;
-        float passCutoff = Math.min(lineEnd, nextStart);
-        float lineDuration = Math.max(lineEnd - start, 0.18f);
-        float colorTrailDuration = clamp(lineDuration * (block.hero ? 0.42f : 0.52f), 0.45f, 1.45f);
+        int total = m.clusters.length;
+        float start = block.startSec;
+        float lineEnd = block.lineEndSec;
+        float passCutoff = block.passCutoffSec;
+        float colorTrailDuration = block.colorTrailSec;
+        // 静态量全部布局期预计算：winTable/字宽/字坐标/印章窗口/终点时刻，零分配零测量
+        float[] winTable = block.winTable;
+        float[] w = block.widthsRef;
+        float[] glyphX = block.glyphX, glyphY = block.glyphY;
 
-        // 非焦点块整体淡化：seeded(文本:行号) 确定性随机 20%~50%（同款文章每次同亮度）
-        float dim = isFocus ? 1f
-                : 0.20f + seeded((line.text != null ? line.text : "") + ":" + li) * 0.30f;
+        // 非焦点块整体淡化（确定性随机 20%~50%，布局期已算入 block.dim）
+        float dim = isFocus ? 1f : block.dim;
 
         float waitingOpacity = (block.hero ? 0.06f : 0.035f) * dim;
         float activeOpacity = (block.hero ? 0.985f : 0.92f) * dim;
@@ -1185,35 +1372,9 @@ public class FumeLyricView extends View {
         passedGlowBase *= dim;
 
         boolean isLineActive = time >= start && time <= passCutoff;
-        boolean hasRevealCompleted = time >= lineEnd;
-        int total = m.clusters.length;
-        float[] w = m.widths(block.fontPx, textPaint);
 
         textPaint.setTextSize(block.fontPx);
-        float baselineOffset = block.lineHeight * (isCJKText(m.text) ? 0.52f : 0.5f);
-
-        // 词时间窗预填表（每帧每块 O(words+total)，后续 O(1) 查询）
-        int[][] ranges = m.wordRanges;
-        float[] winTable = null;   // [g*4] = {wStart,wEnd,glyphStart,glyphEnd}
-        if (ranges != null && ranges.length > 0) {
-            winTable = new float[Math.max(total, 1) * 4];
-            for (int r = 0; r < ranges.length; r++) {
-                int wi = m.wordSourceIdx[r];
-                if (wi < 0 || wi >= line.words.size()) continue;
-                KrcParser.LyricWord word = line.words.get(wi);
-                int s = ranges[r][0], e = ranges[r][1];
-                float wStart = word.startTime / 1000f;
-                float wDur = Math.max(0.001f, word.duration / 1000f);
-                int len = Math.max(1, e - s);
-                float unit = wDur / len;
-                for (int g = s; g < e && g < total; g++) {
-                    winTable[g * 4] = wStart;
-                    winTable[g * 4 + 1] = wStart + wDur;
-                    winTable[g * 4 + 2] = wStart + (g - s) * unit;
-                    winTable[g * 4 + 3] = wStart + (g - s + 1) * unit;
-                }
-            }
-        }
+        float baselineOffset = block.lineHeight * (block.cjk ? 0.52f : 0.5f);
 
         // 行激活：底层行辉光（hero 0.16+0.26·包络 / body 0.12+0.2；逐渲染行一笔合批）
         if (isLineActive) {
@@ -1232,7 +1393,27 @@ public class FumeLyricView extends View {
 
         // 主渲染状态机：0=waiting（未唱）/ 1=settled（色尾完成/passed 终值）合批；
         // 2=dynamic（激活中/尾迹中）逐字素独立画（进度连续无法合并）
-        int activeColor = isChorus ? mixRGB(colorPrimary, colorAccent, 0.35f) : colorAccent;
+        boolean wholeWaiting = time < block.wakeTimeSec || time >= block.settleTimeSec;
+        if (wholeWaiting) {
+            boolean waiting = time < block.wakeTimeSec;
+            if (waiting) {
+                textPaint.setShadowLayer(0, 0, 0, 0);
+                textPaint.setColor(withAlpha(colorPrimary, waitingOpacity));
+            } else {
+                // settled：色尾 trailProgress=1 终值（mixRGB → colorPrimary，辉光 0.1）
+                float settledBlur = (2f + block.fontPx * 0.1f) * (1f - 0.35f) * 0.65f * passedGlowBase;
+                textPaint.setShadowLayer(settledBlur, 0, 0, withAlpha(colorPrimary, 0.1f));
+                textPaint.setColor(withAlpha(colorPrimary, passedOpacity));
+            }
+            for (RenderLine rl : block.renderLines) {
+                if (rl.text.isEmpty()) continue;
+                canvas.drawText(rl.text, block.x + rl.left, block.y + rl.top + baselineOffset, textPaint);
+            }
+            textPaint.setShadowLayer(0, 0, 0, 0);
+            return;
+        }
+
+        int activeColor = block.chorus ? mixRGB(colorPrimary, colorAccent, 0.35f) : colorAccent;
         int printedCount = printedGraphemeCount(block, time);
         int runStart = -1, runState = -1;
         int[] rlOf = block.renderLineOfCluster;
@@ -1256,34 +1437,32 @@ public class FumeLyricView extends View {
                 }
             } else {
                 // 无词 LRC：全行均匀
-                float p = clamp((time - start) / Math.max(lineEnd - start, 0.18f), 0f, 1f);
-                state = (hasRevealCompleted || time >= passCutoff) ? 1
-                        : (g < printedCount ? 2 : 0);
+                state = time >= passCutoff ? 1 : (g < printedCount ? 2 : 0);
             }
 
             // 印章：每字素独立窗口（cutoff 冻结），无词数据无印章
             if (winTable != null) {
                 drawPrintStamp(canvas, block, renderLineOf(block, rlOf, g), g, time, winTable, activeColor,
-                        activeGlowBoost, lineDuration, passCutoff);
+                        activeGlowBoost, passCutoff);
             }
 
             if (state == 2) {
-                flushFumeRun(canvas, block, m, w, rlOf, runStart, g, runState, baselineOffset,
+                flushFumeRun(canvas, block, m, glyphX, glyphY, runStart, g, runState,
                         waitingOpacity, passedOpacity, passedGlowBase);
                 runStart = -1;
-                drawDynamicGrapheme(canvas, block, m, w, rlOf, g, time, winTable,
+                drawDynamicGrapheme(canvas, block, m, glyphX, glyphY, g, time, winTable,
                         waitingOpacity, activeOpacity, passedOpacity, activeColor,
-                        activeGlowBoost, passedGlowBase, colorTrailDuration, passCutoff, baselineOffset);
+                        activeGlowBoost, passedGlowBase, colorTrailDuration, passCutoff);
                 continue;
             }
             if (runStart < 0 || runState != state || rlOf[g] != rlOf[runStart]) {
-                flushFumeRun(canvas, block, m, w, rlOf, runStart, g, runState, baselineOffset,
+                flushFumeRun(canvas, block, m, glyphX, glyphY, runStart, g, runState,
                         waitingOpacity, passedOpacity, passedGlowBase);
                 runStart = g;
                 runState = state;
             }
         }
-        flushFumeRun(canvas, block, m, w, rlOf, runStart, total, runState, baselineOffset,
+        flushFumeRun(canvas, block, m, glyphX, glyphY, runStart, total, runState,
                 waitingOpacity, passedOpacity, passedGlowBase);
         textPaint.setShadowLayer(0, 0, 0, 0);
     }
@@ -1295,14 +1474,11 @@ public class FumeLyricView extends View {
         return block.renderLines.get(idx);
     }
 
-    /** 同态连续段 [s,e) 合批一笔（waiting / settled 终值样式相同才可合并） */
-    private void flushFumeRun(Canvas canvas, Block block, LineMeasures m, float[] w, int[] rlOf,
-                              int s, int e, int state, float baselineOffset,
+    /** 同态连续段 [s,e) 合批一笔（waiting / settled 终值样式相同才可合并；坐标用预布局 glyphX/Y） */
+    private void flushFumeRun(Canvas canvas, Block block, LineMeasures m, float[] glyphX, float[] glyphY,
+                              int s, int e, int state,
                               float waitingOpacity, float passedOpacity, float passedGlowBase) {
-        if (s < 0 || e <= s || (state != 0 && state != 1)) return;
-        RenderLine r = renderLineOf(block, rlOf, s);
-        float x = block.x + r.left + (w[s] - w[r.startGlyph]);
-        float y = block.y + r.top + baselineOffset;
+        if (s < 0 || e <= s || s >= glyphX.length || (state != 0 && state != 1)) return;
         String seg = m.text.substring(m.cuStart[s], m.cuStart[Math.min(e, m.clusters.length)]);
         if (state == 0) {
             textPaint.setShadowLayer(0, 0, 0, 0);
@@ -1313,19 +1489,18 @@ public class FumeLyricView extends View {
             textPaint.setShadowLayer(settledBlur, 0, 0, withAlpha(colorPrimary, 0.1f));
             textPaint.setColor(withAlpha(colorPrimary, passedOpacity));
         }
-        canvas.drawText(seg, x, y, textPaint);
+        canvas.drawText(seg, glyphX[s], glyphY[s], textPaint);
         textPaint.setShadowLayer(0, 0, 0, 0);
     }
 
-    /** 动态字素（激活推进/尾迹褪色，进度连续逐字素画） */
-    private void drawDynamicGrapheme(Canvas canvas, Block block, LineMeasures m, float[] w, int[] rlOf,
+    /** 动态字素（激活推进/尾迹褪色，进度连续逐字素画；坐标用预布局 glyphX/Y） */
+    private void drawDynamicGrapheme(Canvas canvas, Block block, LineMeasures m, float[] glyphX, float[] glyphY,
                                      int g, float time, float[] winTable,
                                      float waitingOpacity, float activeOpacity, float passedOpacity,
                                      int activeColor, float activeGlowBoost, float passedGlowBase,
-                                     float colorTrailDuration, float passCutoff, float baselineOffset) {
-        RenderLine r = renderLineOf(block, rlOf, g);
-        float x = block.x + r.left + (w[g] - w[r.startGlyph]);
-        float y = block.y + r.top + baselineOffset;
+                                     float colorTrailDuration, float passCutoff) {
+        float x = glyphX[g];
+        float y = glyphY[g];
 
         float alpha, shadowBlur = 0f, shadowAlpha = 0f;
         int fillColor, glowColor;
@@ -1372,31 +1547,17 @@ public class FumeLyricView extends View {
         textPaint.setShadowLayer(0, 0, 0, 0);
     }
 
-    /** 印章方块（fumeCanvasText stamp 段直译：每字素独立窗口 + progressWithCutoff 冻结） */
+    /** 印章方块（fumeCanvasText stamp 段直译：每字素独立窗口 + progressWithCutoff 冻结；
+     *  词长/前导/释放窗口布局期已预计算入 stampLead/stampRelease） */
     private void drawPrintStamp(Canvas canvas, Block block, RenderLine r, int g, float time,
                                 float[] winTable, int activeColor, float activeGlowBoost,
-                                float lineDuration, float passCutoff) {
-        float[] w = block.measures.widths(block.fontPx, textPaint);
-        float wStart = winTable[g * 4], wEnd = winTable[g * 4 + 1];
+                                float passCutoff) {
+        float[] w = block.widthsRef;
         float glyphStart = winTable[g * 4 + 2], glyphEnd = winTable[g * 4 + 3];
-        // 词簇数（窗口时长用）
-        int len = 1;
-        int s = g;
-        while (s > 0 && winTable[(s - 1) * 4] == wStart) s--;
-        int e = g;
-        int cap = winTable.length / 4;
-        while (e < cap && winTable[e * 4] == wStart) e++;
-        len = Math.max(1, e - s);
-
-        float wordDuration = Math.max(wEnd - wStart, 0.08f);
-        float glyphWindowDuration = Math.max(wordDuration / len, 0.04f);
-        float activationLead = clamp(Math.min(glyphWindowDuration * 0.86f, lineDuration * 0.16f),
-                0.055f, block.hero ? 0.2f : 0.16f);
-        float activationRelease = activationLead * 0.42f;
         float glyphDuration = Math.max(glyphEnd - glyphStart, 0.001f);
         float glyphTrailStart = glyphStart + glyphDuration * 0.18f;
-        float windowStart = glyphTrailStart - activationLead;
-        float windowEnd = glyphTrailStart + activationRelease;
+        float windowStart = glyphTrailStart - block.stampLead[g];
+        float windowEnd = glyphTrailStart + block.stampRelease[g];
 
         float stampProgress = visualProgressWithCutoff(windowStart, windowEnd - windowStart, time, passCutoff);
         if (stampProgress <= 0f || stampProgress >= 1f) return;
@@ -1413,10 +1574,10 @@ public class FumeLyricView extends View {
                 : (float) Math.pow(1f - fadeProgress, 1.2f);
 
         float glyphAdvance = (g + 1 < w.length ? w[g + 1] : w[g]) - w[g];
+        float centerX = block.glyphX[g] + glyphAdvance * 0.5f;
         String cl = block.measures.clusters[g];
         float glyphVisualWidth = Math.max(glyphAdvance * 0.88f,
                 isCJKText(cl) ? block.fontPx * 0.56f : block.fontPx * 0.38f);
-        float centerX = block.x + r.left + (w[g] - w[r.startGlyph]) + glyphAdvance * 0.5f;
         float dropDistance = block.lineHeight * (block.hero ? 0.24f : 0.2f);
         float stampAlpha = blockPulse * (block.hero ? 0.82f : 0.72f);
         float stampW = glyphVisualWidth + block.fontPx * (block.hero ? 0.18f : 0.12f);
@@ -1441,10 +1602,8 @@ public class FumeLyricView extends View {
         return clamp((time - startedAt) / Math.max(effectiveEnd - startedAt, 0.001f), 0f, 1f);
     }
 
-    private float[] resolveGlowBases() {
-        // normal 档
-        return new float[]{0.92f, 0.62f};
-    }
+    // glowBases normal 档常量（原 resolveGlowBases 每帧分配，直接内联）
+    private static final float GLOW_ACTIVE_BOOST = 0.92f, GLOW_PASSED_BASE = 0.62f;
 
     // ===== 工具（fumeMath 直译）=====
 
