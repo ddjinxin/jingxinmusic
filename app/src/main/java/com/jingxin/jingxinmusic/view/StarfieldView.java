@@ -155,13 +155,21 @@ public class StarfieldView extends View {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        start();
+        if (getVisibility() == VISIBLE) start();
     }
 
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
         stop();
+    }
+
+    /** 壁纸模式下本层被 GONE：停掉逐帧循环，连空转的 invalidate 也不发 */
+    @Override
+    protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (!isAttachedToWindow()) return;
+        if (getVisibility() == VISIBLE) start(); else stop();
     }
 
     private void start() {
