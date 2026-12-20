@@ -50,7 +50,7 @@ michael007js，无明确许可声明，特此注明出处并致谢）。
 
 发行版在 [Gitee](https://gitee.com/dandingjx/jingxin-music/releases) 与 [GitHub](https://github.com/ddjinxin/jingxinmusic/releases) 同步发布，取最新版本的 APK 安装即可。
 
-附件统一命名为 `JingxinMusic_vX.X.X.apk`。早期版本遗留过 `app-release.apk` 等通用名，已在 v1.0.9.9 时全量规范化。注意 GitHub 不支持非 ASCII 附件名（中文会被直接剥掉，`静心音乐_v1.0.6.8.apk` 会变成 `_v1.0.6.8.apk`），因此 GitHub 侧固定用英文名；Gitee 侧可用中文名 `静心音乐_vX.X.X.apk`。
+附件统一命名为 `JingxinMusic_vX.X.X.apk`。早期版本遗留过 `app-release.apk`、`静心音乐_xxx.apk` 等不一致的名字，已全量规范化。注意 GitHub 不支持非 ASCII 附件名（中文会被直接剥掉，`静心音乐_v1.0.6.8.apk` 会变成 `_v1.0.6.8.apk`），为确保两个平台名字一致，统一只使用英文名，不采用中文名。
 
 ---
 
@@ -1183,7 +1183,7 @@ JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" ./gradle
 
 ## 📦 Download & release naming
 
-Releases are published on [Gitee](https://gitee.com/dandingjx/jingxin-music/releases) and [GitHub](https://github.com/ddjinxin/jingxinmusic/releases). Assets follow the naming convention `JingxinMusic_vX.X.X.apk` (GitHub strips non-ASCII characters from asset names, so the Chinese title is only used on Gitee).
+Releases are published on [Gitee](https://gitee.com/dandingjx/jingxin-music/releases) and [GitHub](https://github.com/ddjinxin/jingxinmusic/releases). Assets follow the naming convention `JingxinMusic_vX.X.X.apk` on both platforms (GitHub strips non-ASCII characters from asset names, so the ASCII name is used everywhere for consistency).
 
 ---
 
