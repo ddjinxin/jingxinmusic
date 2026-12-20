@@ -9,7 +9,7 @@ AIGC:
   ReservedCode2: '81743515-a615-497d-bd79-a24d37517785'
 ---
 
-# 静心音乐 / TclawPlay
+# 静心音乐 / JingxinMusic
 
 中文 | [English](#english)
 
@@ -43,6 +43,14 @@ folia 的 classic/pendolo/cadenza/tilt/partita/fume/diorama）为
 频谱部分样式（柱状/酷狗/AI语音/波形柱/扩散圆环/波浪圆环）移植自
 [SpectrumForAndroid](https://github.com/michael007js/SpectrumForAndroid)（作者
 michael007js，无明确许可声明，特此注明出处并致谢）。
+
+---
+
+## 📦 下载与发行版命名
+
+发行版在 [Gitee](https://gitee.com/dandingjx/jingxin-music/releases) 与 [GitHub](https://github.com/ddjinxin/jingxinmusic/releases) 同步发布，取最新版本的 APK 安装即可。
+
+附件统一命名为 `JingxinMusic_vX.X.X.apk`。早期版本遗留过 `app-release.apk` 等通用名，已在 v1.0.9.9 时全量规范化。注意 GitHub 不支持非 ASCII 附件名（中文会被直接剥掉，`静心音乐_v1.0.6.8.apk` 会变成 `_v1.0.6.8.apk`），因此 GitHub 侧固定用英文名；Gitee 侧可用中文名 `静心音乐_vX.X.X.apk`。
 
 ---
 
@@ -1158,7 +1166,7 @@ JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" ./gradle
 
 <a id="english"></a>
 
-# TclawPlay / JingxinMusic
+# JingxinMusic / 静心音乐
 
 [中文](#) | English
 
@@ -1170,6 +1178,12 @@ JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" ./gradle
 <p align="center">
   Entirely generated through AI conversations. The author never reads the code, only converses with AI.
 </p>
+
+---
+
+## 📦 Download & release naming
+
+Releases are published on [Gitee](https://gitee.com/dandingjx/jingxin-music/releases) and [GitHub](https://github.com/ddjinxin/jingxinmusic/releases). Assets follow the naming convention `JingxinMusic_vX.X.X.apk` (GitHub strips non-ASCII characters from asset names, so the Chinese title is only used on Gitee).
 
 ---
 
