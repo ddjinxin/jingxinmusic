@@ -23,7 +23,7 @@ AIGC:
 </p>
 
 <p align="center">
-  🎬 <a href="https://pd.qq.com/s/a8mi9wmfs?b=2">项目演示视频</a>
+  🌐 <a href="http://47.108.134.206">官网</a> ｜ 🎬 <a href="https://pd.qq.com/s/a8mi9wmfs?b=2">项目演示视频</a>
 </p>
 
 ---
@@ -1180,7 +1180,7 @@ JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" ./gradle
 
 ## DEMO
 
-> https://pd.qq.com/s/a8mi9wmfs?b=2
+> http://47.108.134.206
 
 ## 作者
 
@@ -1940,7 +1940,7 @@ The upstream project is AGPL-3.0, consistent with this project's overall license
 
 ## DEMO
 
-> https://pd.qq.com/s/a8mi9wmfs?b=2
+> http://47.108.134.206
 
 ## Author
 
