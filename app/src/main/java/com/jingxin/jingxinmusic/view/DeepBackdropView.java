@@ -74,7 +74,7 @@ public class DeepBackdropView extends BackdropViewBase {
     /** 光柱亮度三件套（light/reach/shaft）复用缓冲 */
     private final float[] lt = new float[3];
 
-    public DeepBackdropView(Context context, SpectrumView spectrum) {
+    public DeepBackdropView(Context context, BassSource spectrum) {
         super(context, spectrum);
         recomputeColors();
     }

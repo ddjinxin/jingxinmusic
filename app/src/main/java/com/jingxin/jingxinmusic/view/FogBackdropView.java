@@ -45,7 +45,7 @@ public class FogBackdropView extends BackdropViewBase {
 
     private int deep, fog;
 
-    public FogBackdropView(Context context, SpectrumView spectrum) {
+    public FogBackdropView(Context context, BassSource spectrum) {
         super(context, spectrum);
         deep = deepOf(dominant, night);
         fog = fogOf(dominant, night);

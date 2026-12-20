@@ -101,6 +101,8 @@ public class ImmersivePageV2 extends StagePage {
     private int spectrumBottomMargin = -1, spectrumBottomMarginL = -1;
     private static final float SPECTRUM_HIDDEN_MARGIN_DP = 5f;
     private boolean bgHostResumed = true;
+    /** 效果页全屏遮挡：皮肤背景帧链显式暂停（遮挡不会让 isShown 变 false） */
+    private boolean backdropSuspended;
     private int bgSkinMode = 0;
     /** 页面是否已激活（横竖切换重入不重复收起侧栏） */
     private boolean pageActive;
@@ -540,8 +542,8 @@ public class ImmersivePageV2 extends StagePage {
     private void showBackdrop() {
         for (BackdropViewBase v : backdrops()) {
             v.setVisibility(backdropModeOf(v) == bgSkinMode ? View.VISIBLE : View.GONE);
-            v.setPlaying(playing);
-            v.setHostResumed(bgHostResumed);
+            v.setPlaying(playing && !backdropSuspended);
+            v.setHostResumed(bgHostResumed && !backdropSuspended);
             v.setNight(night);
             v.setDominant(com.jingxin.jingxinmusic.util.ThemeColors.getBackdropDominant());
         }
@@ -1018,6 +1020,16 @@ public class ImmersivePageV2 extends StagePage {
         if (aurora != null) aurora.setHostResumed(resumed);
         if (auroraL != null) auroraL.setHostResumed(resumed);
         // 五种动态背景全部跟着宿主闸门（此前只传了烟雾，其余皮肤退后台仍在空算）
-        if (installed) for (BackdropViewBase v : backdrops()) v.setHostResumed(resumed);
+        if (installed) for (BackdropViewBase v : backdrops()) v.setHostResumed(resumed && !backdropSuspended);
+    }
+
+    @Override
+    public void setBackdropSuspended(boolean suspended) {
+        backdropSuspended = suspended;
+        if (!installed) return;
+        for (BackdropViewBase v : backdrops()) {
+            v.setPlaying(playing && !suspended);
+            v.setHostResumed(bgHostResumed && !suspended);
+        }
     }
 }

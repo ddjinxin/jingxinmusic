@@ -58,9 +58,9 @@ public abstract class LyricEffectPage extends FrameLayout {
     public abstract void applyHighlightColor(int color);
 
     /**
-     * 壁纸模式注入（Manager attach 时调用一次）：
-     * true = 壁纸层已垫底（index 0），自绘背景（starfield 等）应隐藏停刷省性能；
-     * false = 默认背景（现状）。子类按需覆盖。
+     * 自定义背景注入（Manager attach 时调用一次）：
+     * true = 壁纸层/动态皮肤背景已垫底（index 0），自绘背景（starfield 等）应隐藏停刷省性能；
+     * false = 默认背景（效果页自带）。子类按需覆盖。
      */
     public void onWallpaperModeChanged(boolean wallpaper) { }
 

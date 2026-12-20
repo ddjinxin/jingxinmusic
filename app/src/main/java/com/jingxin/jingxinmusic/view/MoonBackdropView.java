@@ -134,7 +134,7 @@ public class MoonBackdropView extends BackdropViewBase {
         }
     }
 
-    public MoonBackdropView(Context context, SpectrumView spectrum) {
+    public MoonBackdropView(Context context, BassSource spectrum) {
         super(context, spectrum);
         // 近段行距：高端 0.008（山脊/云倒影更锐），低端车机保持 0.012 控成本
         nearStep = PerfProfile.lowEnd() ? 0.012f : 0.008f;

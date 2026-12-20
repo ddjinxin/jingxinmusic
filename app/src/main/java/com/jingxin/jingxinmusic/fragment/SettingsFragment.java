@@ -114,8 +114,9 @@ public class SettingsFragment extends BaseFloatFragment {
 
     // 歌词动效壁纸
     private TextView tvEffectWallpaperTitle, tvEffectWallpaperDesc, rowPickWallpaper;
-    private TextView[] wallpaperModeTabs = new TextView[2];
-    private boolean currentWallpaperMode = false;
+    private TextView[] wallpaperModeTabs = new TextView[3];
+    /** 当前选择的效果页背景模式：default / wallpaper / dynamic */
+    private String currentBgMode = com.jingxin.jingxinmusic.util.EffectWallpaperStore.MODE_DEFAULT;
     private com.jingxin.jingxinmusic.view.FilePickerView activePicker; // 壁纸文件选择叠层（乐酷同款 View 方案）
     private TextView tvDayStartLabel, tvDayStartValue, tvNightStartLabel, tvNightStartValue, tvTimeSeparator;
     private View timeSelectorRow;
@@ -357,6 +358,7 @@ public class SettingsFragment extends BaseFloatFragment {
         // 歌词动效壁纸控件
         wallpaperModeTabs[0] = view.findViewById(R.id.effect_wallpaper_tab_default);
         wallpaperModeTabs[1] = view.findViewById(R.id.effect_wallpaper_tab_wallpaper);
+        wallpaperModeTabs[2] = view.findViewById(R.id.effect_wallpaper_tab_dynamic);
         rowPickWallpaper = view.findViewById(R.id.row_pick_wallpaper);
         // 时间选择行的 TextView 提前到 initViews 初始化，确保 applyTheme 能覆盖颜色
         tvDayStartLabel = view.findViewById(R.id.tv_day_start_label);
@@ -693,6 +695,9 @@ public class SettingsFragment extends BaseFloatFragment {
                 prefs.edit().putInt(KEY_BG_SKIN, index).commit();
                 currentBgSkinIndex = index;
                 updateBgSkinTabColors();
+                // 动态背景依赖皮肤：皮肤切换后刷新「歌词动效背景」动态 tab 可用性与文案
+                updateWallpaperTabColors();
+                updateWallpaperStatusText();
                 String[] names = {"默认", "双色", "烟雾", "极光", "星空", "月夜", "深海"};
                 Toast.makeText(requireContext(), names[index], Toast.LENGTH_SHORT).show();
             });
@@ -711,7 +716,30 @@ public class SettingsFragment extends BaseFloatFragment {
         }
     }
 
-    // ==================== 歌词动效壁纸 ====================
+    // ==================== 歌词动效背景（默认/壁纸/动态） ====================
+
+    /** 模式 tab 下标 → 模式值 */
+    private static final String[] BG_MODES = {
+            com.jingxin.jingxinmusic.util.EffectWallpaperStore.MODE_DEFAULT,
+            com.jingxin.jingxinmusic.util.EffectWallpaperStore.MODE_WALLPAPER,
+            com.jingxin.jingxinmusic.util.EffectWallpaperStore.MODE_DYNAMIC,
+    };
+
+    /** 皮肤下标 → 名称（文案用） */
+    private static final String[] BG_SKIN_NAMES = {"默认", "双色", "烟雾", "极光", "星空", "月夜", "深海"};
+
+    /** 动态背景可用皮肤：烟雾/极光/星空/月夜/深海（默认/双色不提供动态底） */
+    public static boolean isDynamicBgSkin(android.content.Context context) {
+        int s = getBgSkin(context);
+        return s == BG_SKIN_FOG || s == BG_SKIN_POLAR || s == BG_SKIN_STAR
+                || s == BG_SKIN_MOON || s == BG_SKIN_DEEP;
+    }
+
+    /** 当前背景皮肤名称（动态背景文案用） */
+    public static String bgSkinName(android.content.Context context) {
+        int s = getBgSkin(context);
+        return (s >= 0 && s < BG_SKIN_NAMES.length) ? BG_SKIN_NAMES[s] : BG_SKIN_NAMES[0];
+    }
 
     private void setupEffectWallpaperSelector(View view) {
         tvEffectWallpaperTitle = view.findViewById(R.id.tv_effect_wallpaper_title);
@@ -720,13 +748,13 @@ public class SettingsFragment extends BaseFloatFragment {
         applyItemTheme(tvEffectWallpaperTitle, tvEffectWallpaperDesc);
         rowPickWallpaper.setTextColor(titleColor()); // 日夜主题初始化（后续 applyTheme 统一刷）
 
-        // tab 展示与实际生效模式一致：壁纸模式但未设壁纸时效果页回退默认背景，tab 按默认显示
-        currentWallpaperMode = com.jingxin.jingxinmusic.util.EffectWallpaperStore.isWallpaperMode(requireContext())
-                && com.jingxin.jingxinmusic.util.EffectWallpaperStore.hasWallpaper(requireContext());
+        // 存储的是用户选择本身：动态背景在皮肤不合法时只是不生效（回退默认），
+        // 切回合法皮肤后自动恢复，不需要用户重选
+        currentBgMode = com.jingxin.jingxinmusic.util.EffectWallpaperStore.getMode(requireContext());
 
-        for (int i = 0; i < 2; i++) {
-            final boolean wallpaper = (i == 1);
-            wallpaperModeTabs[i].setOnClickListener(v -> selectWallpaperMode(wallpaper));
+        for (int i = 0; i < wallpaperModeTabs.length; i++) {
+            final String mode = BG_MODES[i];
+            wallpaperModeTabs[i].setOnClickListener(v -> selectBgMode(mode));
         }
         rowPickWallpaper.setOnClickListener(v -> {
             // View 叠层方案（同乐酷驾驶 FilePickerView）：乐酷悬浮模式下应用内容在
@@ -735,8 +763,7 @@ public class SettingsFragment extends BaseFloatFragment {
             if (activePicker != null) return; // 已打开
             activePicker = new com.jingxin.jingxinmusic.view.FilePickerView(requireContext(), fileName -> {
                 // 选中即已复制+启用壁纸模式，同步 tab 与文案（回调即时刷新）
-                currentWallpaperMode = com.jingxin.jingxinmusic.util.EffectWallpaperStore.isWallpaperMode(requireContext())
-                        && com.jingxin.jingxinmusic.util.EffectWallpaperStore.hasWallpaper(requireContext());
+                currentBgMode = com.jingxin.jingxinmusic.util.EffectWallpaperStore.getMode(requireContext());
                 updateWallpaperTabColors();
                 updateWallpaperStatusText();
             });
@@ -752,45 +779,79 @@ public class SettingsFragment extends BaseFloatFragment {
         updateWallpaperStatusText();
     }
 
-    private void selectWallpaperMode(boolean wallpaper) {
-        if (wallpaper == currentWallpaperMode) return;
-        if (wallpaper && !com.jingxin.jingxinmusic.util.EffectWallpaperStore.hasWallpaper(requireContext())) {
+    private void selectBgMode(String mode) {
+        if (mode.equals(currentBgMode)) return;
+        if (com.jingxin.jingxinmusic.util.EffectWallpaperStore.MODE_WALLPAPER.equals(mode)
+                && !com.jingxin.jingxinmusic.util.EffectWallpaperStore.hasWallpaper(requireContext())) {
             Toast.makeText(requireContext(), "请先选择壁纸文件", Toast.LENGTH_SHORT).show();
             return;
         }
-        com.jingxin.jingxinmusic.util.EffectWallpaperStore.setMode(requireContext(), wallpaper);
-        currentWallpaperMode = wallpaper;
+        if (com.jingxin.jingxinmusic.util.EffectWallpaperStore.MODE_DYNAMIC.equals(mode)
+                && !isDynamicBgSkin(requireContext())) {
+            Toast.makeText(requireContext(),
+                    "动态背景需先在「播放页背景效果」中选择烟雾/极光/星空/月夜/深海",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        com.jingxin.jingxinmusic.util.EffectWallpaperStore.setMode(requireContext(), mode);
+        currentBgMode = mode;
         updateWallpaperTabColors();
         updateWallpaperStatusText();
-        Toast.makeText(requireContext(), wallpaper ? "已切换为壁纸模式" : "已切换为默认背景", Toast.LENGTH_SHORT).show();
+        String toast;
+        if (com.jingxin.jingxinmusic.util.EffectWallpaperStore.MODE_WALLPAPER.equals(mode)) {
+            toast = "已切换为壁纸模式";
+        } else if (com.jingxin.jingxinmusic.util.EffectWallpaperStore.MODE_DYNAMIC.equals(mode)) {
+            toast = "已切换为动态背景（跟随" + bgSkinName(requireContext()) + "皮肤）";
+        } else {
+            toast = "已切换为默认背景";
+        }
+        Toast.makeText(requireContext(), toast, Toast.LENGTH_SHORT).show();
     }
 
     private void updateWallpaperTabColors() {
         if (tvEffectWallpaperTitle == null) return;
         int activeColor = isNightMode ? ThemeColors.nightTabActive() : ThemeColors.dayTabActive();
         int inactiveColor = secondaryColor();
-        for (int i = 0; i < 2; i++) {
+        boolean dynamicAvailable = isDynamicBgSkin(requireContext());
+        for (int i = 0; i < wallpaperModeTabs.length; i++) {
             if (wallpaperModeTabs[i] == null) continue;
-            boolean selected = ((i == 1) == currentWallpaperMode);
-            wallpaperModeTabs[i].setTextColor(selected ? activeColor : inactiveColor);
-            wallpaperModeTabs[i].setTypeface(null, selected ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+            boolean selected = BG_MODES[i].equals(currentBgMode);
+            // 动态 tab：当前皮肤不提供动态底 → 弱化灰显（选中态也弱化，表示暫未生效）
+            boolean disabled = com.jingxin.jingxinmusic.util.EffectWallpaperStore.MODE_DYNAMIC.equals(BG_MODES[i])
+                    && !dynamicAvailable;
+            wallpaperModeTabs[i].setAlpha(disabled ? 0.4f : 1f);
+            wallpaperModeTabs[i].setTextColor((selected && !disabled) ? activeColor : inactiveColor);
+            wallpaperModeTabs[i].setTypeface(null, (selected && !disabled)
+                    ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
         }
     }
 
-    /** 壁纸状态：FilePicker 返回后 onResume 重刷（选中即复制完成） */
+    /** 状态文案：按模式三路分派（壁纸文件名 / 动态皮肤名 / 默认） */
     private void updateWallpaperStatusText() {
         if (tvEffectWallpaperDesc == null) return;
         java.io.File f = com.jingxin.jingxinmusic.util.EffectWallpaperStore.findWallpaperFile(requireContext());
-        boolean mode = com.jingxin.jingxinmusic.util.EffectWallpaperStore.isWallpaperMode(requireContext());
-        if (f == null) {
-            tvEffectWallpaperDesc.setText("尚未设置壁纸，当前使用默认背景");
-            if (rowPickWallpaper != null) rowPickWallpaper.setText("选择壁纸文件");
-        } else {
-            // 显示源文件名（用户所选原始名）；老数据无记录时兜底显示存储名
-            String name = com.jingxin.jingxinmusic.util.EffectWallpaperStore.getSourceName(requireContext());
+        // 显示源文件名（用户所选原始名）；老数据无记录时兜底显示存储名
+        String name = null;
+        if (f != null) {
+            name = com.jingxin.jingxinmusic.util.EffectWallpaperStore.getSourceName(requireContext());
             if (name == null) name = f.getName();
-            tvEffectWallpaperDesc.setText(mode ? "壁纸模式 · " + name : "当前默认背景 · 已设壁纸 " + name);
-            if (rowPickWallpaper != null) rowPickWallpaper.setText("重新选择壁纸（当前 " + name + "）");
+        }
+        if (com.jingxin.jingxinmusic.util.EffectWallpaperStore.MODE_DYNAMIC.equals(currentBgMode)) {
+            if (isDynamicBgSkin(requireContext())) {
+                tvEffectWallpaperDesc.setText("动态 · 跟随背景皮肤（" + bgSkinName(requireContext()) + "）");
+            } else {
+                tvEffectWallpaperDesc.setText("动态 · 当前皮肤为" + bgSkinName(requireContext())
+                        + "，暂回退默认背景（需选烟雾/极光/星空/月夜/深海）");
+            }
+        } else if (com.jingxin.jingxinmusic.util.EffectWallpaperStore.MODE_WALLPAPER.equals(currentBgMode) && name != null) {
+            tvEffectWallpaperDesc.setText("壁纸模式 · " + name);
+        } else if (name != null) {
+            tvEffectWallpaperDesc.setText("当前默认背景 · 已设壁纸 " + name);
+        } else {
+            tvEffectWallpaperDesc.setText("尚未设置壁纸，当前使用默认背景");
+        }
+        if (rowPickWallpaper != null) {
+            rowPickWallpaper.setText(name != null ? "重新选择壁纸（当前 " + name + "）" : "选择壁纸文件");
         }
     }
 

@@ -78,6 +78,9 @@ public abstract class StagePage {
     /** 宿主（Fragment）前后台闸门：车机 ROM 退后台不下发窗口隐藏，帧链动画需宿主生命周期兜底（无动画背景页空桩） */
     public void setHostResumed(boolean resumed) {}
 
+    /** 效果页全屏遮挡时暂停皮肤背景帧链（被完全遮挡仍算 isShown，需显式停；无背景页空桩） */
+    public void setBackdropSuspended(boolean suspended) {}
+
     // ===== 旧 Scene 接口兼容映射（双轨期 Fragment 统一调度用） =====
 
     public boolean shouldShowSpectrumButton(int spectrumStyle) { return true; }

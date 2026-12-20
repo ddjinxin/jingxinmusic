@@ -661,9 +661,10 @@ public class PlayerFragment extends BaseFloatFragment {
                     @Override public void playNext() { PlayerFragment.this.playNext(); }
                     @Override public void playSongAt(int delta) { PlayerFragment.this.playSongAt(delta); }
                 });
-        // 效果页退出回调：拼贴页恢复卡内频谱（detach 时刻）
+        // 效果页退出回调：皮肤背景恢复帧链；拼贴页恢复卡内频谱（detach 时刻）
         lyricEffectManager.setOnDetachListener(() -> {
             com.jingxin.jingxinmusic.stage.StagePage cp = activePage();
+            if (cp != null) cp.setBackdropSuspended(false);
             if (cp instanceof com.jingxin.jingxinmusic.stage.CollagePageV2) {
                 ((com.jingxin.jingxinmusic.stage.CollagePageV2) cp).setEffectPageActive(false);
             }
@@ -2158,6 +2159,8 @@ public class PlayerFragment extends BaseFloatFragment {
         int idx = requireContext().getSharedPreferences(SettingsFragment.PREFS_NAME, Context.MODE_PRIVATE)
                 .getInt(KEY_LYRIC_EFFECT_MODE, 0);
         if (idx < 0 || idx >= effects.length) idx = 0;
+        // 效果页全屏遮挡：底层皮肤背景先停帧（遮挡不改变 isShown，不停仍会 30fps 白算）
+        if (cp != null) cp.setBackdropSuspended(true);
         lyricEffectManager.attach(effects[idx]);
     }
 
@@ -2199,11 +2202,12 @@ public class PlayerFragment extends BaseFloatFragment {
                 if (lyricEffectManager != null && !lyricEffectManager.isActive()) {
                     ctx.getSharedPreferences(SettingsFragment.PREFS_NAME, Context.MODE_PRIVATE)
                             .edit().putInt(KEY_LYRIC_EFFECT_MODE, pick).apply();
-                    // 拼贴页：动效页全屏沉浸，卡内频谱隐藏
+                    // 拼贴页：动效页全屏沉浸，卡内频谱隐藏；皮肤背景先停帧（遮挡不改变 isShown）
                     com.jingxin.jingxinmusic.stage.StagePage cpk = activePage();
                     if (cpk instanceof com.jingxin.jingxinmusic.stage.CollagePageV2) {
                         ((com.jingxin.jingxinmusic.stage.CollagePageV2) cpk).setEffectPageActive(true);
                     }
+                    if (cpk != null) cpk.setBackdropSuspended(true);
                     lyricEffectManager.attach(effects[pick]);
                 }
             }));

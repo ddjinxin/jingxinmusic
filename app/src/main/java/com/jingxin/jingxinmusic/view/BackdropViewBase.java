@@ -35,7 +35,8 @@ public abstract class BackdropViewBase extends View {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable frame = this::onFrame;
 
-    protected final SpectrumView spectrum;
+    /** 低音源（播放页喂 SpectrumView；效果页无频谱时为包装包络的适配器，可为 null） */
+    protected final BassSource spectrum;
     protected Bitmap canvas, before;
     protected int[] px;
     protected int cw, ch;
@@ -50,7 +51,7 @@ public abstract class BackdropViewBase extends View {
     private long lastNs, nextNs, fadeStart = -1;
     private final long frameNs;
 
-    protected BackdropViewBase(Context context, SpectrumView spectrum) {
+    protected BackdropViewBase(Context context, BassSource spectrum) {
         super(context);
         this.spectrum = spectrum;
         PerfProfile.init(context);

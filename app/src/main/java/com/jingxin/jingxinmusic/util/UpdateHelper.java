@@ -48,7 +48,7 @@ public class UpdateHelper {
 
     // GitHub 仓库
     private static final String REPO_OWNER = "ddjinxin";
-    private static final String REPO_NAME  = "TclawPlay";
+    private static final String REPO_NAME  = "jingxinmusic";
     private static final String GITHUB_API_URL =
             "https://api.github.com/repos/" + REPO_OWNER + "/" + REPO_NAME + "/releases/latest";
 

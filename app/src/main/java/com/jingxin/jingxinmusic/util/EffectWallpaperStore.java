@@ -7,9 +7,9 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 
 /**
- * 歌词动效壁纸存储（移植乐酷驾驶 GridBackgroundView 壁纸机制，两态简化版）
+ * 歌词动效壁纸存储（移植乐酷驾驶 GridBackgroundView 壁纸机制）
  *
- * 模式：default（默认背景，效果页现状）/ wallpaper（壁纸模式）
+ * 模式：default（默认背景，效果页自带星空）/ wallpaper（壁纸模式）/ dynamic（动态背景，跟随播放页背景皮肤）
  * 文件：应用私有目录 effect_wallpaper/wallpaper.{ext}（保留原始扩展名）
  *      图片 .jpg/.jpeg/.png/.webp/.bmp | 视频 .mp4/.3gp/.webm/.mkv
  * 复制即覆盖：copy 先删 wallpaper.* 全扩展名旧文件再复制（乐酷同款）
@@ -22,6 +22,8 @@ public final class EffectWallpaperStore {
     public static final String KEY_SRC_NAME = "lyric_effect_bg_src_name";
     public static final String MODE_DEFAULT = "default";
     public static final String MODE_WALLPAPER = "wallpaper";
+    /** 动态背景：跟随播放页背景皮肤（烟雾/极光/星空/月夜/深海） */
+    public static final String MODE_DYNAMIC = "dynamic";
 
     private static final String DIR_NAME = "effect_wallpaper";
     private static final String FILE_PREFIX = "wallpaper";
@@ -34,14 +36,31 @@ public final class EffectWallpaperStore {
 
     // ==================== 模式 ====================
 
+    /** 当前模式（非法/未设置值回落 default） */
+    public static String getMode(Context ctx) {
+        String m = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_MODE, MODE_DEFAULT);
+        if (MODE_WALLPAPER.equals(m) || MODE_DYNAMIC.equals(m)) return m;
+        return MODE_DEFAULT;
+    }
+
     public static boolean isWallpaperMode(Context ctx) {
-        return MODE_WALLPAPER.equals(ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getString(KEY_MODE, MODE_DEFAULT));
+        return MODE_WALLPAPER.equals(getMode(ctx));
+    }
+
+    /** 动态背景模式（是否真正生效还看背景皮肤，见 SettingsFragment.isDynamicBgSkin） */
+    public static boolean isDynamicMode(Context ctx) {
+        return MODE_DYNAMIC.equals(getMode(ctx));
+    }
+
+    public static void setMode(Context ctx, String mode) {
+        String m = (MODE_WALLPAPER.equals(mode) || MODE_DYNAMIC.equals(mode)) ? mode : MODE_DEFAULT;
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putString(KEY_MODE, m).apply();
     }
 
     public static void setMode(Context ctx, boolean wallpaper) {
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-                .putString(KEY_MODE, wallpaper ? MODE_WALLPAPER : MODE_DEFAULT).apply();
+        setMode(ctx, wallpaper ? MODE_WALLPAPER : MODE_DEFAULT);
     }
 
     // ==================== 目录与文件 ====================

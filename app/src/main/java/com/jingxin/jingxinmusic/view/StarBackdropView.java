@@ -39,7 +39,7 @@ public class StarBackdropView extends BackdropViewBase {
     /** 深处色（夜空基调）、银河带两色 */
     private int deep, bandA, bandB;
 
-    public StarBackdropView(Context context, SpectrumView spectrum) {
+    public StarBackdropView(Context context, BassSource spectrum) {
         super(context, spectrum);
         recomputeColors();
     }

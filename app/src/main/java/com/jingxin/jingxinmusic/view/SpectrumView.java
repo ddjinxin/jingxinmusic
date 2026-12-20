@@ -21,7 +21,7 @@ import java.util.Random;
  * 圆环模式有三种子模式：柱状、爆炸、波形
  * 扩散圆环模式无子模式
  */
-public class SpectrumView extends View {
+public class SpectrumView extends View implements BassSource {
     
     
     // 频谱样式常量

@@ -42,7 +42,9 @@ folia 的 classic/pendolo/cadenza/tilt/partita/fume/diorama）为
 衍生实现，分发时须保留本声明及其版权信息。
 频谱部分样式（柱状/酷狗/AI语音/波形柱/扩散圆环/波浪圆环）移植自
 [SpectrumForAndroid](https://github.com/michael007js/SpectrumForAndroid)（作者
-michael007js，无明确许可声明，特此注明出处并致谢）。
+michael007js，无明确许可声明，特此注明出处并致谢）。五种动态背景皮肤
+（烟雾/极光/星空/月夜/深海，源自 Cloudy 的 fog / aurora / stars / moon /
+deepSource 场景）借鉴自 Cloudy（作者 nya-owo），特此注明出处并致谢。
 
 ---
 
@@ -54,7 +56,21 @@ michael007js，无明确许可声明，特此注明出处并致谢）。
 
 ---
 
-## 📢 最新版本 (v1.0.9.9)
+## 📢 最新版本 (v1.1.0.0)
+
+### v1.1.0.0 (2026-12)
+#### 新功能
+
+- **五种动态背景皮肤** —— 背景皮肤由 2 种扩至 7 种：新增烟雾、极光、星空、月夜、深海。均借鉴 Cloudy 项目
+
+#### 优化
+
+- 优化歌词动效性能
+
+#### 修复
+
+- 修复BUG
+
 
 ### v1.0.9.9 (2026-12)
 #### 新功能
@@ -392,12 +408,23 @@ michael007js，无明确许可声明，特此注明出处并致谢）。
 
 <!--EN-->
 
-## 📢 Latest Version (v1.0.9.9)
+## 📢 Latest Version (v1.1.0.0)
 
-### v1.0.9.9 (2026-12)
+### v1.1.0.0 (2026-12)
 #### New Features
 
-- **New gallery playback style** — 3D cover wall: custom track-based non-uniform slot layout, center snapping, Y-axis layered perspective on both sides, covers with reflections; now-playing cover keeps a swaying indicator; portrait shows title/artist, landscape shows lyrics only
+- **Five dynamic background skins** — Background skins expanded from 2 to 7: Fog, Aurora, Starry Sky, Moonlit Night and Deep Sea. All inspired by the Cloudy project
+
+#### Improvements
+
+- Improved lyric effect performance
+
+#### Fixes
+
+- Bug fixes
+
+
+### v1.0.9.9 (2026-12) — 3D cover wall: custom track-based non-uniform slot layout, center snapping, Y-axis layered perspective on both sides, covers with reflections; now-playing cover keeps a swaying indicator; portrait shows title/artist, landscape shows lyrics only
 
 #### Improvements
 
@@ -1204,10 +1231,27 @@ Some spectrum styles (Columnar / Kugou / AI Voice / Wave Column / Diffusion Ring
 Wave Ring) are ported from
 [SpectrumForAndroid](https://github.com/michael007js/SpectrumForAndroid)
 (by michael007js, no explicit license notice; attributed here with thanks).
+The five dynamic background skins (Fog / Aurora / Starry Sky / Moonlit Night /
+Deep Sea, from Cloudy's fog / aurora / stars / moon / deepSource scenes) are
+inspired by Cloudy (by nya-owo); attributed here with thanks.
 
 ---
 
-## 📢 Latest Version (v1.0.9.9)
+## 📢 Latest Version (v1.1.0.0)
+
+### v1.1.0.0 (2026-12)
+#### New Features
+
+- **Five dynamic background skins** — Background skins expanded from 2 to 7: Fog, Aurora, Starry Sky, Moonlit Night and Deep Sea. All inspired by the Cloudy project
+
+#### Improvements
+
+- Improved lyric effect performance
+
+#### Fixes
+
+- Bug fixes
+
 
 ### v1.0.9.9 (2026-12)
 #### New Features

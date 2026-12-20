@@ -5,12 +5,21 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 
+import com.jingxin.jingxinmusic.fragment.SettingsFragment;
 import com.jingxin.jingxinmusic.model.Song;
 import com.jingxin.jingxinmusic.player.PlayerStateHub;
 import com.jingxin.jingxinmusic.util.EffectWallpaperStore;
+import com.jingxin.jingxinmusic.util.ThemeColors;
+import com.jingxin.jingxinmusic.view.BackdropViewBase;
+import com.jingxin.jingxinmusic.view.BassSource;
 import com.jingxin.jingxinmusic.view.CoverFlowView;
+import com.jingxin.jingxinmusic.view.DeepBackdropView;
 import com.jingxin.jingxinmusic.view.EffectWallpaperView;
+import com.jingxin.jingxinmusic.view.FogBackdropView;
+import com.jingxin.jingxinmusic.view.MoonBackdropView;
 import com.jingxin.jingxinmusic.view.PendoloClockworkView;
+import com.jingxin.jingxinmusic.view.PolarBackdropView;
+import com.jingxin.jingxinmusic.view.StarBackdropView;
 
 /**
  * 歌词效果管理器（效果注册/进退/Hub 订阅分发）
@@ -59,6 +68,8 @@ public class LyricEffectManager {
     private final PlayerController playerController;
     private LyricEffectPage activePage;      // 当前效果页（效果本体，STARFIELD/GLOW 多态）
     private boolean active = false;
+    /** 动态背景层（跟随背景皮肤；与壁纸层互斥） */
+    private BackdropViewBase dynamicBackdrop;
 
     private PlayerStateHub.Observer stateObserver;
     private PlayerStateHub.ProgressObserver progressObserver;
@@ -138,8 +149,8 @@ public class LyricEffectManager {
         //（壁纸死链/未加载完成）会透出底下播放页——垫层纯黑底色，保证效果页永远不透明
         activePage.setBackgroundColor(android.graphics.Color.BLACK);
 
-        // 壁纸模式：壁纸层垫底插入（盖住页面背景色/渐变/星空），失败回退默认背景
-        if (injectWallpaper()) {
+        // 自定义背景三路分派：壁纸 / 动态（跟随肤）/ 自绘星空；注入成功即让自带星空让位
+        if (injectCustomBackground()) {
             activePage.onWallpaperModeChanged(true);
         }
 
@@ -209,9 +220,15 @@ public class LyricEffectManager {
         if (onDetachListener != null) onDetachListener.run(); // 效果页释放回调（拼贴页恢复卡内频谱）
 
         // 淡出后移除（ViewPropertyAnimator 终点 alpha=0，结束回调移除视图）
+        final BackdropViewBase pageBackdrop = dynamicBackdrop;
+        dynamicBackdrop = null;
         page.animate().alpha(0f).setDuration(FADE_MS).withEndAction(() -> {
             // 壁纸层随页释放（图片 recycle / 视频 stop+release）
             if (page.getWallpaperView() != null) page.getWallpaperView().release();
+            if (pageBackdrop != null) {
+                pageBackdrop.setPlaying(false);
+                pageBackdrop.setHostResumed(false);
+            }
             if (page.getParent() == host) host.removeView(page);
         }).start();
         page.setOnClickListener(null);
@@ -222,6 +239,55 @@ public class LyricEffectManager {
 
     public void setOnDetachListener(Runnable listener) {
         this.onDetachListener = listener;
+    }
+
+    /** 自定义背景分派：壁纸 / 动态（跟随皮肤） / 均不适用时回退效果页自带背景 */
+    private boolean injectCustomBackground() {
+        if (host == null || activePage == null) return false;
+        String mode = EffectWallpaperStore.getMode(host.getContext());
+        if (EffectWallpaperStore.MODE_DYNAMIC.equals(mode)) return injectDynamicBackdrop();
+        if (EffectWallpaperStore.MODE_WALLPAPER.equals(mode)) return injectWallpaper();
+        return false;
+    }
+
+    /** 动态背景注入：按当前背景皮肤新建对应渲染器垫底（皮肤为默认/双色时不注入，回退自带星空） */
+    private boolean injectDynamicBackdrop() {
+        if (!SettingsFragment.isDynamicBgSkin(host.getContext())) return false;
+        // 低频源：直接读播放页的低频包络（无频谱环境时 0，背景仍缓慢漂移）
+        BassSource bass = new BassSource() {
+            @Override public float getBassLevel() {
+                return bassProvider != null ? bassProvider.getBassEnergy() : 0f;
+            }
+            @Override public float getRawLowLevel() { return getBassLevel(); }
+        };
+        int skin = SettingsFragment.getBgSkin(host.getContext());
+        BackdropViewBase v;
+        switch (skin) {
+            case SettingsFragment.BG_SKIN_POLAR: v = new PolarBackdropView(host.getContext(), bass); break;
+            case SettingsFragment.BG_SKIN_STAR:  v = new StarBackdropView(host.getContext(), bass); break;
+            case SettingsFragment.BG_SKIN_MOON:  v = new MoonBackdropView(host.getContext(), bass); break;
+            case SettingsFragment.BG_SKIN_DEEP:  v = new DeepBackdropView(host.getContext(), bass); break;
+            default:                             v = new FogBackdropView(host.getContext(), bass); break;
+        }
+        // 效果页恒为暗场：固定夜间调色板；主色用全局封面主色（与播放页同源）
+        v.setNight(true);
+        v.setDominant(ThemeColors.getBackdropDominant());
+        v.setPlaying(hub != null && hub.isPlaying());
+        v.setHostResumed(true);
+        activePage.addView(v, 0, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // 轻暗场：偏亮皮肤（极光/月夜）压重一点，其余皮肤只做极淡压暗；上/下重、中部轻，静态零帧成本
+        int peak = (skin == SettingsFragment.BG_SKIN_POLAR || skin == SettingsFragment.BG_SKIN_MOON)
+                ? 0x5C : 0x29;
+        android.graphics.drawable.GradientDrawable scrimBg = new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{peak << 24, (peak / 3) << 24, peak << 24});
+        View scrim = new View(host.getContext());
+        scrim.setBackground(scrimBg);
+        activePage.addView(scrim, 1, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        dynamicBackdrop = v;
+        return true;
     }
 
     /** 壁纸模式注入：设置开启且壁纸文件存在 → 垫底插入渲染层，成功与否均返回是否处于壁纸模式 */
@@ -253,6 +319,8 @@ public class LyricEffectManager {
             LyricEffectPage p = activePage;
             if (p == null) return;
             p.onSongChanged(state.song);
+            // 动态背景跟随播放态：暂停缓停、开播缓起
+            if (dynamicBackdrop != null) dynamicBackdrop.setPlaying(state.playing);
             // 歌/日夜/皮肤变化都可能改变播放页高亮色：重拉注入
             applyCurrentHighlight();
         };
@@ -276,6 +344,11 @@ public class LyricEffectManager {
         coverColorObserver = (top, bottom) -> {
             // 高亮色走播放页真值通道（下一帧拉取）
             applyCurrentHighlight();
+            // 动态背景换色：主色在播放页同帧稍后写入，延一帧读取（同 refreshFogTint）
+            final BackdropViewBase bd = dynamicBackdrop;
+            if (bd != null) bd.post(() -> {
+                if (dynamicBackdrop == bd) bd.setDominant(ThemeColors.getBackdropDominant());
+            });
             // 氛围微尘直接吃封面双色（星空页无此需求则忽略）
             if (activePage instanceof GlowEffectPage) ((GlowEffectPage) activePage).onCoverColorsChanged(top, bottom);
             if (activePage instanceof PendoloEffectPage) ((PendoloEffectPage) activePage).onCoverColorsChanged(top, bottom);

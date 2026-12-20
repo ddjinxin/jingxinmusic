@@ -69,7 +69,7 @@ public class PolarBackdropView extends BackdropViewBase {
     private final RectF starDst = new RectF();
     private Bitmap starSprite;
 
-    public PolarBackdropView(Context context, SpectrumView spectrum) {
+    public PolarBackdropView(Context context, BassSource spectrum) {
         super(context, spectrum);
         recomputeColors();
     }
