@@ -67,6 +67,9 @@ public class SettingsFragment extends BaseFloatFragment {
     public static final int BG_SKIN_STAR = 4;
     public static final int BG_SKIN_MOON = 5;
     public static final int BG_SKIN_DEEP = 6;
+    /** 随机档：bg_skin 存此记号值，实际生效皮肤每次切歌重抽并存 KEY_BG_SKIN_RANDOM_CURRENT */
+    public static final int BG_SKIN_RANDOM = 7;
+    public static final String KEY_BG_SKIN_RANDOM_CURRENT = "bg_skin_random_current";
 
     // 歌词高亮颜色 preferences 存在 "theme" SharedPreferences 中
     public static final String KEY_DAY_LYRIC_COLOR = "day_lyric_color";
@@ -109,7 +112,7 @@ public class SettingsFragment extends BaseFloatFragment {
     private TextView btnTitleSizeLandMinus, btnTitleSizeLandPlus, btnTitleSizePortraitMinus, btnTitleSizePortraitPlus;
     private android.widget.Spinner spinnerAutoHideControls;
     private TextView tvAutoHideControlsTitle, tvAutoHideControlsDesc;
-    private TextView[] bgSkinTabs = new TextView[7];
+    private TextView[] bgSkinTabs = new TextView[8];
     private int currentBgSkinIndex = 0;
 
     // 歌词动效壁纸
@@ -176,8 +179,44 @@ public class SettingsFragment extends BaseFloatFragment {
 
     /** 读取背景皮肤模式（未设置过默认1=双色光晕，1075及以前用户升级后默认体验新皮肤） */
     public static int getBgSkin(Context context) {
+        int saved = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getInt(KEY_BG_SKIN, BG_SKIN_AURORA);
+        if (saved == BG_SKIN_RANDOM) {
+            // 随机档：返回当前抽中的皮肤（所有读点透明拿到有效值；恒为五种动态皮肤之一）
+            return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getInt(KEY_BG_SKIN_RANDOM_CURRENT, BG_SKIN_FOG);
+        }
+        return saved;
+    }
+
+    /** 原始存值（含随机档 7）：设置页选中态/随机档判定用 */
+    public static int getSavedBgSkin(Context context) {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getInt(KEY_BG_SKIN, BG_SKIN_AURORA);
+    }
+
+    /** 随机档写入当前抽中皮肤（选定/切歌重抽共用；commit 与主选择一致防丢） */
+    public static void setRandomBgSkinRoll(Context context, int skin) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putInt(KEY_BG_SKIN_RANDOM_CURRENT, skin).commit();
+    }
+
+    /** 随机档候选池：烟雾/极光/星空/月夜/深海（默认/双色无动态视觉，不入池） */
+    private static final int[] BG_SKIN_RANDOM_POOL = {
+            BG_SKIN_FOG, BG_SKIN_POLAR, BG_SKIN_STAR, BG_SKIN_MOON, BG_SKIN_DEEP
+    };
+    private static final java.util.Random BG_SKIN_RANDOM_SRC = new java.util.Random();
+
+    /** 随机抽一种动态皮肤，排除 exclude（当前生效皮肤，避免切歌撞同款） */
+    public static int pickRandomBgSkin(int exclude) {
+        int n = 0;
+        for (int s : BG_SKIN_RANDOM_POOL) if (s != exclude) n++;
+        int pick = BG_SKIN_RANDOM_SRC.nextInt(n);
+        for (int s : BG_SKIN_RANDOM_POOL) {
+            if (s == exclude) continue;
+            if (pick-- == 0) return s;
+        }
+        return BG_SKIN_FOG;
     }
 
     /** 退出前同步落盘：设置页的写入都走 apply 异步队列，主页「关闭」是 System.exit(0) 硬杀，
@@ -355,6 +394,7 @@ public class SettingsFragment extends BaseFloatFragment {
         bgSkinTabs[4] = view.findViewById(R.id.bg_skin_tab_4);
         bgSkinTabs[5] = view.findViewById(R.id.bg_skin_tab_5);
         bgSkinTabs[6] = view.findViewById(R.id.bg_skin_tab_6);
+        bgSkinTabs[7] = view.findViewById(R.id.bg_skin_tab_7);
         // 歌词动效壁纸控件
         wallpaperModeTabs[0] = view.findViewById(R.id.effect_wallpaper_tab_default);
         wallpaperModeTabs[1] = view.findViewById(R.id.effect_wallpaper_tab_wallpaper);
@@ -683,23 +723,33 @@ public class SettingsFragment extends BaseFloatFragment {
         tvBgSkinDesc = view.findViewById(R.id.tv_bg_skin_desc);
         applyItemTheme(tvBgSkinTitle, tvBgSkinDesc);
 
-        currentBgSkinIndex = getBgSkin(requireContext());
+        currentBgSkinIndex = getSavedBgSkin(requireContext());
         updateBgSkinTabColors();
 
-        for (int i = 0; i < 7; i++) {
+        for (int i = 0; i < 8; i++) {
             final int index = i;
             bgSkinTabs[i].setOnClickListener(v -> {
                 if (index == currentBgSkinIndex) return;
                 SharedPreferences prefs = requireContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
                 // 同步 commit：apply 是异步队列，慢机上被「关闭」的 System.exit 截断会丢设置
-                prefs.edit().putInt(KEY_BG_SKIN, index).commit();
+                if (index == BG_SKIN_RANDOM) {
+                    // 随机档：存记号值，立即抽一种动态皮肤生效（排除当前，画面当场变）
+                    int rolled = pickRandomBgSkin(getBgSkin(requireContext()));
+                    prefs.edit().putInt(KEY_BG_SKIN, BG_SKIN_RANDOM).commit();
+                    setRandomBgSkinRoll(requireContext(), rolled);
+                } else {
+                    prefs.edit().putInt(KEY_BG_SKIN, index).commit();
+                }
                 currentBgSkinIndex = index;
                 updateBgSkinTabColors();
                 // 动态背景依赖皮肤：皮肤切换后刷新「歌词动效背景」动态 tab 可用性与文案
                 updateWallpaperTabColors();
                 updateWallpaperStatusText();
-                String[] names = {"默认", "双色", "烟雾", "极光", "星空", "月夜", "深海"};
-                Toast.makeText(requireContext(), names[index], Toast.LENGTH_SHORT).show();
+                String[] names = {"默认", "双色", "烟雾", "极光", "星空", "月夜", "深海", "随机"};
+                Toast.makeText(requireContext(),
+                        index == BG_SKIN_RANDOM
+                                ? "随机 · " + bgSkinName(requireContext()) : names[index],
+                        Toast.LENGTH_SHORT).show();
             });
         }
     }
@@ -709,7 +759,7 @@ public class SettingsFragment extends BaseFloatFragment {
         int activeColor = isNightMode ? ThemeColors.nightTabActive() : ThemeColors.dayTabActive();
         int inactiveColor = secondaryColor();
 
-        for (int i = 0; i < 7; i++) {
+        for (int i = 0; i < 8; i++) {
             boolean selected = (i == currentBgSkinIndex);
             bgSkinTabs[i].setTextColor(selected ? activeColor : inactiveColor);
             bgSkinTabs[i].setTypeface(null, selected ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);

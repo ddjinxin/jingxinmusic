@@ -67,6 +67,7 @@ public class LyricEffectManager {
     private final HighlightColorProvider colorProvider;
     private final PlayerController playerController;
     private LyricEffectPage activePage;      // 当前效果页（效果本体，STARFIELD/GLOW 多态）
+    private Effect currentEffect;            // 当前效果（随机档切歌换效判定用）
     private boolean active = false;
     /** 动态背景层（跟随背景皮肤；与壁纸层互斥） */
     private BackdropViewBase dynamicBackdrop;
@@ -87,6 +88,8 @@ public class LyricEffectManager {
 
     public boolean isActive() { return active; }
 
+    public Effect getCurrentEffect() { return currentEffect; }
+
     /** 注入低频能量源（时计用；可随时换置/null） */
     public void setBassEnergyProvider(BassEnergyProvider p) { this.bassProvider = p; }
 
@@ -97,7 +100,39 @@ public class LyricEffectManager {
         // 中断 ViewPropertyAnimator），旧页/其壁纸层滞留树上——按 tag 清扫，防叠层与泄漏
         cleanOrphanPages();
         active = true;
+        activatePage(effect);
+        subscribe();
+    }
 
+    /**
+     * 随机档切歌换效：效果页保持激活，直接换页（旧页淡出，新页淡入）。
+     * 不走 detach/attach：退订重订会触发 onDetachListener（拼贴页频谱闪现/背景停帧恢复一帧），
+     * 且退出监听会把宿主协作状态开关抖一遍；观察者读 activePage 字段判空，换页窗口天然安全。
+     * @return 是否真正换页（未激活/重复效返回 false）
+     */
+    public boolean swapEffect(Effect effect) {
+        if (!active || host == null || activePage == null || effect == currentEffect) return false;
+        final LyricEffectPage old = activePage;
+        final BackdropViewBase oldBackdrop = dynamicBackdrop;
+        dynamicBackdrop = null;
+        activePage = null;
+        old.animate().cancel();
+        old.setOnClickListener(null);
+        old.animate().alpha(0f).setDuration(FADE_MS).withEndAction(() -> {
+            if (old.getWallpaperView() != null) old.getWallpaperView().release();
+            if (oldBackdrop != null) {
+                oldBackdrop.setPlaying(false);
+                oldBackdrop.setHostResumed(false);
+            }
+            if (old.getParent() == host) host.removeView(old);
+        }).start();
+        activatePage(effect);
+        return true;
+    }
+
+    /** 建页公共段（attach/swapEffect 共用）：创建+挂树+淡入+首帧数据灌入 */
+    private void activatePage(Effect effect) {
+        currentEffect = effect;
         // 封面流数据源适配（两页共用）
         CoverFlowView.SongProvider coverProvider = new CoverFlowView.SongProvider() {
             @Override
@@ -174,8 +209,6 @@ public class LyricEffectManager {
         // 尚未回调（bound=false），歌曲列表返回 null → 封面流永不加载（Hub 仅值变化才推）。
         // 此处轮询补灌，兜掉竞态窗口；列表就绪即止
         retryInitialData(0);
-
-        subscribe();
     }
 
     /** 清扫树上残留的旧效果页（tag 识别，与当前页不同才移除） */

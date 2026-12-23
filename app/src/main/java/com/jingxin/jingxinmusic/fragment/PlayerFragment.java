@@ -93,7 +93,23 @@ public class PlayerFragment extends BaseFloatFragment {
     private android.widget.PopupWindow lyricEffectPickerPopup; // 歌词动效选择浮窗（星空/流光/时计）
     private com.jingxin.jingxinmusic.ui.PlaylistPopupUI.Panel activePanel; // 播放页当前弹窗句柄（歌单/顶栏五窗共用，供日夜换肤）
     private android.widget.PopupWindow playbackPopup; // 历史键统一浮窗（顶部 Tab：当前播放 / 播放历史）
-    private static final String KEY_LYRIC_EFFECT_MODE = "lyric_effect_mode"; // 0=星空 1=流光 2=时计
+    private static final String KEY_LYRIC_EFFECT_MODE = "lyric_effect_mode"; // 0=星空 1=流光 2=时计 ... 7=镜台 8=随机档
+    /** 歌词动效名（下标=lyric_effect_mode 存值） */
+    private static final String[] LYRIC_EFFECT_NAMES = {"星空", "流光", "时计", "心象", "倾诉", "云阶", "浮名", "镜台"};
+    /** 歌词动效枚举映射（与 LYRIC_EFFECT_NAMES 下标一致；随机档不在此列） */
+    private static final com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect[] LYRIC_EFFECTS = {
+            com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.STARFIELD,
+            com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.GLOW,
+            com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.PENDELO,
+            com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.CADENZA,
+            com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.TILT,
+            com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.PARTITA,
+            com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.FUME,
+            com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.DIORAMA,
+    };
+    /** 随机档：lyric_effect_mode 记号值；有效果页激活时每次切歌换一档动效 */
+    private static final int LYRIC_EFFECT_MODE_RANDOM = 8;
+    private final java.util.Random lyricEffectRandom = new java.util.Random();
 
     // 低频能量包络（时计摆轮驱动；FFT 回调里累积，主线程读取）
     private volatile float bassEnergySmoothed;
@@ -274,11 +290,44 @@ public class PlayerFragment extends BaseFloatFragment {
                 if (wasRadio != nowRadio) {
                     switchScene();
                 }
+                // 三随机档 Toast 合并：同一次切歌的随机换风格/换皮肤/换动效收成一条
+                //（如「随机 · 沉浸 · 星空 · 流光」），单开一档时仍为「随机 · 沉浸」
+                StringBuilder rndToast = new StringBuilder();
                 // 随机档：普通歌曲每次切歌重抽一档风格（电台页不抽；离开电台这一跳也换新）。
                 // 频谱/背景/封面全部走与手动切换同一条生效路径，规则一致
                 if (coverStyle == COVER_STYLE_RANDOM && !nowRadio) {
                     randomizedStyle = pickRandomStyle(randomizedStyle);
                     applyCoverStyleChange(false); // 封面由下方切歌流程统一重载
+                    rndToast.append("随机 · ").append(styleNameOf(randomizedStyle));
+                }
+                // 背景皮肤随机档：每次切歌随机换一种动态皮肤（五种，排除当前）。
+                // 生效链与设置页返回路径一致：字段+helper+Hub 同步，视觉由下方切歌流程的
+                // loadCover → onCoverArrived → applyBackgroundState 按新 bgSkinMode 分发
+                if (SettingsFragment.getSavedBgSkin(requireContext()) == SettingsFragment.BG_SKIN_RANDOM) {
+                    int nextBg = SettingsFragment.pickRandomBgSkin(bgSkinMode);
+                    SettingsFragment.setRandomBgSkinRoll(requireContext(), nextBg);
+                    bgSkinMode = nextBg;
+                    sceneHelper.bgSkinMode = nextBg;
+                    stateHub.setBgSkinMode(nextBg); // 值必变化（排除当前），Hub 通知 V2 页同步皮肤字段
+                    stateHub.setNightMode(visualNight()); // 与 onResume 皮肤切换段一致
+                    updateThemeUI();
+                    if (rndToast.length() > 0) rndToast.append(" · ");
+                    else rndToast.append("随机 · ");
+                    rndToast.append(SettingsFragment.bgSkinName(requireContext()));
+                }
+                // 歌词动效随机档：效果页激活时每次切歌换一档动效（与随机播放风格同规则，避免与当前画面重复）
+                if (lyricEffectManager != null && lyricEffectManager.isActive() && isLyricEffectRandomMode()) {
+                    com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect next =
+                            pickRandomLyricEffect(lyricEffectManager.getCurrentEffect());
+                    if (lyricEffectManager.swapEffect(next)) {
+                        if (rndToast.length() > 0) rndToast.append(" · ");
+                        else rndToast.append("随机 · ");
+                        rndToast.append(lyricEffectNameOf(next));
+                    }
+                }
+                if (rndToast.length() > 0) {
+                    android.widget.Toast.makeText(requireContext(), rndToast.toString(),
+                            android.widget.Toast.LENGTH_SHORT).show();
                 }
                 // Hub 封面/歌词快照失效（新歌数据到达前，独立页不读到旧歌缓存）
                 stateHub.invalidateCoverAndLyric();
@@ -2059,6 +2108,9 @@ public class PlayerFragment extends BaseFloatFragment {
         coverStyle = style;
         requireContext().getSharedPreferences("theme", Context.MODE_PRIVATE).edit().putInt("cover_style", coverStyle).apply();
         applyCoverStyleChange(true);
+        // Toast 由各入口自弹（切歌重抽路径并入随机合并 Toast，不再单独弹）
+        android.widget.Toast.makeText(requireContext(), styleNameOf(style),
+                android.widget.Toast.LENGTH_SHORT).show();
     }
 
     /** 启用随机档：prefs 只存记号值，立即抽一档生效（排除当前画面档） */
@@ -2068,6 +2120,8 @@ public class PlayerFragment extends BaseFloatFragment {
         requireContext().getSharedPreferences("theme", Context.MODE_PRIVATE).edit().putInt("cover_style", COVER_STYLE_RANDOM).apply();
         randomizedStyle = pickRandomStyle(prev);
         applyCoverStyleChange(true);
+        android.widget.Toast.makeText(requireContext(), "随机 · " + styleNameOf(randomizedStyle),
+                android.widget.Toast.LENGTH_SHORT).show();
     }
 
     /**
@@ -2101,11 +2155,6 @@ public class PlayerFragment extends BaseFloatFragment {
 
         // 重新加载封面
         if (reloadCover) loadCover();
-
-        String name = styleNameOf(coverStyle == COVER_STYLE_RANDOM ? randomizedStyle : coverStyle);
-        if (coverStyle == COVER_STYLE_RANDOM) name = "随机 · " + name;
-        android.widget.Toast.makeText(requireContext(), name,
-                android.widget.Toast.LENGTH_SHORT).show();
     }
 
     /**
@@ -2211,27 +2260,59 @@ public class PlayerFragment extends BaseFloatFragment {
      */
     private void enterRememberedLyricEffect() {
         if (lyricEffectManager == null || lyricEffectManager.isActive()) return;
+        int mode = readLyricEffectMode();
+        com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect target =
+                mode == LYRIC_EFFECT_MODE_RANDOM ? pickRandomLyricEffect(null) : LYRIC_EFFECTS[mode];
+        attachLyricEffect(target);
+    }
+
+    /**
+     * 进入效果页公共段（选择弹窗/记忆直入共用）：拼贴页频谱隐藏 + 皮肤背景停帧 + attach
+     */
+    private void attachLyricEffect(com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect effect) {
         // 拼贴页：动效页全屏沉浸，卡内频谱隐藏
         com.jingxin.jingxinmusic.stage.StagePage cp = activePage();
         if (cp instanceof com.jingxin.jingxinmusic.stage.CollagePageV2) {
             ((com.jingxin.jingxinmusic.stage.CollagePageV2) cp).setEffectPageActive(true);
         }
-        com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect[] effects = {
-                com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.STARFIELD,
-                com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.GLOW,
-                com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.PENDELO,
-                com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.CADENZA,
-                com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.TILT,
-                com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.PARTITA,
-                com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.FUME,
-                com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.DIORAMA,
-        };
-        int idx = requireContext().getSharedPreferences(SettingsFragment.PREFS_NAME, Context.MODE_PRIVATE)
-                .getInt(KEY_LYRIC_EFFECT_MODE, 0);
-        if (idx < 0 || idx >= effects.length) idx = 0;
         // 效果页全屏遮挡：底层皮肤背景先停帧（遮挡不改变 isShown，不停仍会 30fps 白算）
         if (cp != null) cp.setBackdropSuspended(true);
-        lyricEffectManager.attach(effects[idx]);
+        lyricEffectManager.attach(effect);
+    }
+
+    /** 读档：随机档原样保留，其余越界归位星空 */
+    private int readLyricEffectMode() {
+        int mode = requireContext().getSharedPreferences(SettingsFragment.PREFS_NAME, Context.MODE_PRIVATE)
+                .getInt(KEY_LYRIC_EFFECT_MODE, 0);
+        if (mode == LYRIC_EFFECT_MODE_RANDOM) return mode;
+        return (mode < 0 || mode >= LYRIC_EFFECTS.length) ? 0 : mode;
+    }
+
+    private boolean isLyricEffectRandomMode() {
+        return readLyricEffectMode() == LYRIC_EFFECT_MODE_RANDOM;
+    }
+
+    /** 随机抽一档动效（exclude 非空时避免与当前画面重复；首次进入传 null） */
+    private com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect pickRandomLyricEffect(
+            com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect exclude) {
+        int n = 0;
+        for (com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect e : LYRIC_EFFECTS) {
+            if (e != exclude) n++;
+        }
+        int pick = lyricEffectRandom.nextInt(n);
+        for (com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect e : LYRIC_EFFECTS) {
+            if (e == exclude) continue;
+            if (pick-- == 0) return e;
+        }
+        return LYRIC_EFFECTS[0];
+    }
+
+    /** 动效枚举 → 名（随机档 Toast 用） */
+    private static String lyricEffectNameOf(com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect e) {
+        for (int i = 0; i < LYRIC_EFFECTS.length; i++) {
+            if (LYRIC_EFFECTS[i] == e) return LYRIC_EFFECT_NAMES[i];
+        }
+        return LYRIC_EFFECT_NAMES[0];
     }
 
         /**
@@ -2241,47 +2322,40 @@ public class PlayerFragment extends BaseFloatFragment {
         if (togglePopupClose(lyricEffectPickerPopup)) return;
         if (lyricEffectManager == null || lyricEffectManager.isActive()) return;
 
-        String[] names = {"星空", "流光", "时计", "心象", "倾诉", "云阶", "浮名", "镜台"};
-        final com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect[] effects = {
-                com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.STARFIELD,
-                com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.GLOW,
-                com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.PENDELO,
-                com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.CADENZA,
-                com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.TILT,
-                com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.PARTITA,
-                com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.FUME,
-                com.jingxin.jingxinmusic.lyriceffect.LyricEffectManager.Effect.DIORAMA,
-        };
-
         Context ctx = requireContext();
-        int current = ctx.getSharedPreferences(SettingsFragment.PREFS_NAME, Context.MODE_PRIVATE)
-                .getInt(KEY_LYRIC_EFFECT_MODE, 0);
-        if (current < 0 || current >= names.length) current = 0;
+        int mode = readLyricEffectMode();
+        final boolean randomMode = mode == LYRIC_EFFECT_MODE_RANDOM;
+        final int current = randomMode ? -1 : mode;
         float sf = PlaylistPopupUI.scale(ctx);
         int accent = PlaylistPopupUI.titleColor(isNightMode);
 
         android.widget.LinearLayout container = PlaylistPopupUI.container(ctx, "歌词动效", sf, isNightMode, accent);
         android.widget.LinearLayout list = new android.widget.LinearLayout(ctx);
         list.setOrientation(android.widget.LinearLayout.VERTICAL);
-        for (int i = 0; i < names.length; i++) {
+        for (int i = 0; i < LYRIC_EFFECT_NAMES.length; i++) {
             final int pick = i;
-            list.addView(PlaylistPopupUI.item(ctx, names[i], sf, isNightMode,
+            list.addView(PlaylistPopupUI.item(ctx, LYRIC_EFFECT_NAMES[i], sf, isNightMode,
                     i == current ? PlaylistPopupUI.STATE_SELECTED : PlaylistPopupUI.STATE_NORMAL,
                     accent, v -> {
                 lyricEffectPickerPopup.dismiss();
                 if (lyricEffectManager != null && !lyricEffectManager.isActive()) {
                     ctx.getSharedPreferences(SettingsFragment.PREFS_NAME, Context.MODE_PRIVATE)
                             .edit().putInt(KEY_LYRIC_EFFECT_MODE, pick).apply();
-                    // 拼贴页：动效页全屏沉浸，卡内频谱隐藏；皮肤背景先停帧（遮挡不改变 isShown）
-                    com.jingxin.jingxinmusic.stage.StagePage cpk = activePage();
-                    if (cpk instanceof com.jingxin.jingxinmusic.stage.CollagePageV2) {
-                        ((com.jingxin.jingxinmusic.stage.CollagePageV2) cpk).setEffectPageActive(true);
-                    }
-                    if (cpk != null) cpk.setBackdropSuspended(true);
-                    lyricEffectManager.attach(effects[pick]);
+                    attachLyricEffect(LYRIC_EFFECTS[pick]);
                 }
             }));
         }
+        // 随机档：效果页激活时每次切歌自动换一档动效，列尾独立一项
+        list.addView(PlaylistPopupUI.item(ctx, "随机", sf, isNightMode,
+                randomMode ? PlaylistPopupUI.STATE_SELECTED : PlaylistPopupUI.STATE_NORMAL,
+                accent, v -> {
+            lyricEffectPickerPopup.dismiss();
+            if (lyricEffectManager != null && !lyricEffectManager.isActive()) {
+                ctx.getSharedPreferences(SettingsFragment.PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit().putInt(KEY_LYRIC_EFFECT_MODE, LYRIC_EFFECT_MODE_RANDOM).apply();
+                attachLyricEffect(pickRandomLyricEffect(null));
+            }
+        }));
         PlaylistPopupUI.equalize(list);
         lyricEffectPickerPopup = new android.widget.PopupWindow();
         activePanel = showPlayerListPanel(lyricEffectPickerPopup, ctx, container, list, sf);
