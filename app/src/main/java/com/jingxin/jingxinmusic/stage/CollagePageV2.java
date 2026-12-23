@@ -163,6 +163,19 @@ CollageWallView.OnExpandedCoverTapListener coverTap = () -> {
         // 补帧重试防文字层卡死 GONE（歌名消失）
         topBarHandler.post(syncRetry);
         topBarHandler.postDelayed(syncRetry, 400);
+        // 织块墙全屏不透明（onDraw 首笔即铺底色），动态背景被 100% 遮住；
+        // 停帧闸门 isShown 不识别遮挡，不停仍会 30fps 白算满帧——恒停帧
+        setBackdropSuspended(true);
+    }
+
+    /**
+     * 拼贴页背景恒停帧：动效页退出时宿主会无条件恢复 setBackdropSuspended(false)，
+     * 若不覆写守卫，拼贴下背景会被重新点亮白算——一律强制 true（本页墙永远盖住背景，
+     * 无需任何动态背景帧）
+     */
+    @Override
+    public void setBackdropSuspended(boolean suspended) {
+        super.setBackdropSuspended(true);
     }
 
     @Override
