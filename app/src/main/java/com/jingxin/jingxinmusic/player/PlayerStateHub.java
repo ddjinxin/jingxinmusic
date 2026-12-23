@@ -290,13 +290,24 @@ public class PlayerStateHub {
         });
     }
 
-    /** 切歌时清除封面/双色/歌词缓存（新歌数据到来前，快照读旧值语义明确） */
+    /** 切歌时清除封面/双色/歌词缓存，并广播歌词清空（订阅页立即弃旧词，防新词加载失败时永久残留上一首） */
     public void invalidateCoverAndLyric() {
         coverBitmap = null;
         hasCoverColors = false;
         coverColorTop = 0;
         coverColorBottom = 0;
-        lyricData = null;
+        clearLyricData();
+    }
+
+    /** 歌词清空广播（切歌/切电台）。观察者收到 null 即清空歌词区 */
+    public void clearLyricData() {
+        if (this.lyricData == null) return;
+        this.lyricData = null;
+        notifyOnMain(() -> {
+            for (LyricObserver o : lyricObservers) {
+                try { o.onLyricLoaded(null); } catch (Exception ignored) {}
+            }
+        });
     }
 
     /** 歌词广播（生产端：歌词加载/下载完成）。空 lines 不广播 */

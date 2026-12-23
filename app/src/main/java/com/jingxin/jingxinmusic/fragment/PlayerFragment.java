@@ -148,6 +148,7 @@ public class PlayerFragment extends BaseFloatFragment {
     private static final int COVER_STYLE_COLLAGE_V2 = 8; // 第9风格：拼贴 V2（自研织块墙）
     private static final int COVER_STYLE_RADIO_V2 = 9;   // 电台专用：星空收音机页（动态分流，非用户可选风格）
     private static final int COVER_STYLE_GALLERY_V2 = 10; // 第10风格：画廊（3D 封面画廊）
+    private static final int COVER_STYLE_RANDOM = 11;     // 随机档：prefs 记号值，实际风格存 randomizedStyle
     /** V2 风格名（下标=风格值-4，供风格弹窗与切换 Toast 共用） */
     private static final String[] STYLE_V2_NAMES = {"经典", "沉浸", "唱机", "轮播", "拼贴", "画廊"};
     /** V2 风格值映射（弹窗下标 → 实际风格值；电台 9 不参与用户选择，跳过） */
@@ -171,7 +172,37 @@ public class PlayerFragment extends BaseFloatFragment {
         if (style < COVER_STYLE_CLASSIC_V2) return style + COVER_STYLE_CLASSIC_V2;
         return style > COVER_STYLE_GALLERY_V2 ? COVER_STYLE_CLASSIC_V2 : style;
     }
+
+    /**
+     * 读 prefs 播放风格：随机档记号原样保留（首档抽定一次），其余规范化。
+     * 随机档不能用 normalizeCoverStyle（会被当越界回落经典）。
+     */
+    private int readSavedCoverStyle(Context ctx) {
+        int saved = ctx.getSharedPreferences("theme", Context.MODE_PRIVATE)
+                .getInt("cover_style", COVER_STYLE_CLASSIC);
+        if (saved != COVER_STYLE_RANDOM) return normalizeCoverStyle(saved);
+        if (randomizedStyle < COVER_STYLE_CLASSIC_V2) {
+            randomizedStyle = pickRandomStyle(-1); // 冷启动首档随机，此后每次切歌重抽
+        }
+        return COVER_STYLE_RANDOM;
+    }
+
+    /** 随机抽一档用户风格（排除 exclude，避免抽到当前画面；exclude<=0 不排除） */
+    private int pickRandomStyle(int exclude) {
+        int n = 0;
+        for (int v : STYLE_V2_VALUES) if (v != exclude) n++;
+        int pick = styleRandom.nextInt(n);
+        for (int v : STYLE_V2_VALUES) {
+            if (v == exclude) continue;
+            if (pick-- == 0) return v;
+        }
+        return STYLE_V2_VALUES[0];
+    }
+
     private int coverStyle = COVER_STYLE_CLASSIC;
+    /** 随机档下实际生效的风格（coverStyle==RANDOM 时有意义；<CLASSIC_V2 视为未初始化） */
+    private int randomizedStyle;
+    private final java.util.Random styleRandom = new java.util.Random();
     private int bgSkinMode = 0; // 0=默认模式, 1=双色光晕
     // 背景皮肤控制器（组件化第3步）：背景渲染收口，updateThemeUI 委托分发
     private int lastAuroraCoverColor = 0; // 光晕模式最近一次封面提取色（用于日夜切换重新映射歌词色）
@@ -242,6 +273,12 @@ public class PlayerFragment extends BaseFloatFragment {
                 boolean nowRadio = newSong.sourceType == Song.SOURCE_RADIO;
                 if (wasRadio != nowRadio) {
                     switchScene();
+                }
+                // 随机档：普通歌曲每次切歌重抽一档风格（电台页不抽；离开电台这一跳也换新）。
+                // 频谱/背景/封面全部走与手动切换同一条生效路径，规则一致
+                if (coverStyle == COVER_STYLE_RANDOM && !nowRadio) {
+                    randomizedStyle = pickRandomStyle(randomizedStyle);
+                    applyCoverStyleChange(false); // 封面由下方切歌流程统一重载
                 }
                 // Hub 封面/歌词快照失效（新歌数据到达前，独立页不读到旧歌缓存）
                 stateHub.invalidateCoverAndLyric();
@@ -721,7 +758,7 @@ public class PlayerFragment extends BaseFloatFragment {
         // 读取主题状态并同步所有 UI
         Context ctx = requireContext();
         isNightMode = ctx.getSharedPreferences("theme", Context.MODE_PRIVATE).getBoolean("isNight", true);
-        coverStyle = normalizeCoverStyle(ctx.getSharedPreferences("theme", Context.MODE_PRIVATE).getInt("cover_style", COVER_STYLE_CLASSIC));
+        coverStyle = readSavedCoverStyle(ctx);
         bgSkinMode = SettingsFragment.getBgSkin(ctx);
         stateHub.setBgSkinMode(bgSkinMode); // 必须在读取 bgSkinMode 之后写中枢（此前写在读取前，恒写 0=默认皮肤）
         stateHub.setNightMode(visualNight()); // 固定夜间皮肤：中枢夜态按 visualNight 收敛（须在读到 bgSkinMode/coverStyle 后）
@@ -801,7 +838,7 @@ public class PlayerFragment extends BaseFloatFragment {
         }
         // 从设置页返回时重读背景皮肤和封面风格，切换即时生效
         int savedBgSkin = SettingsFragment.getBgSkin(requireContext());
-        int savedCoverStyle = normalizeCoverStyle(requireContext().getSharedPreferences("theme", Context.MODE_PRIVATE).getInt("cover_style", COVER_STYLE_CLASSIC));
+        int savedCoverStyle = readSavedCoverStyle(requireContext());
         boolean skinOrStyleChanged = savedBgSkin != bgSkinMode || savedCoverStyle != coverStyle;
         if (skinOrStyleChanged) {
             bgSkinMode = savedBgSkin;
@@ -1484,8 +1521,8 @@ public class PlayerFragment extends BaseFloatFragment {
      *（用户偏好仍保存在 coverStyle/prefs，离开电台自动恢复）。
      */
     private int effectiveCoverStyle() {
-        return (song != null && song.sourceType == Song.SOURCE_RADIO)
-                ? COVER_STYLE_RADIO_V2 : coverStyle;
+        if (song != null && song.sourceType == Song.SOURCE_RADIO) return COVER_STYLE_RADIO_V2;
+        return coverStyle == COVER_STYLE_RANDOM ? randomizedStyle : coverStyle;
     }
 
     /**
@@ -1563,7 +1600,7 @@ public class PlayerFragment extends BaseFloatFragment {
 
         // 电台：直播流没有歌词——不搜索（防台名误匹配到无关歌词），并清空 V2 页上一首遗留歌词
         if (song.sourceType == Song.SOURCE_RADIO) {
-            stateHub.setLyricData(null);
+            stateHub.clearLyricData();
             return;
         }
 
@@ -1571,11 +1608,16 @@ public class PlayerFragment extends BaseFloatFragment {
         String artist = song.artist;
         if ("<unknown>".equals(artist)) artist = "";
 
+        // 防串台守卫（与 loadCover 对齐）：慢网在线重试（3次×3s）期间切歌，
+        // 旧歌线程晚归不得覆盖新歌歌词（覆盖后无广播纠正，会一直显示错的）
+        final com.jingxin.jingxinmusic.model.Song reqSong = song;
+
         File lyricsDir = new File(requireContext().getExternalFilesDir(null), "lyrics");
 
         LyricFetcher.loadLyric(title, artist, song.filePath, lyricsDir, new LyricFetcher.LyricCallback() {
             @Override
             public void onLyricFetched(KrcParser.LyricData lyricData) {
+                if (isActivityGone() || reqSong != song) return;
                 if (lyricData != null && lyricData.lines != null && !lyricData.lines.isEmpty()) {
                     // Hub 歌词通道广播（独立页订阅；同一 LyricData 对象引用转发，零重复解析）
                     stateHub.setLyricData(lyricData); // 广播 V2 页（双写旧实例已删）
@@ -1977,11 +2019,13 @@ public class PlayerFragment extends BaseFloatFragment {
         if (togglePopupClose(stylePickerPopup)) return;
 
         Context ctx = requireContext();
-        int raw = -1;
-        for (int i = 0; i < STYLE_V2_VALUES.length; i++) {
-            if (coverStyle == STYLE_V2_VALUES[i]) { raw = i; break; }
+        boolean randomMode = coverStyle == COVER_STYLE_RANDOM;
+        int raw = 0; // 旧风格异常态归位经典
+        if (!randomMode) {
+            for (int i = 0; i < STYLE_V2_VALUES.length; i++) {
+                if (coverStyle == STYLE_V2_VALUES[i]) { raw = i; break; }
+            }
         }
-        if (raw < 0) raw = 0; // 旧风格异常态归位经典
         final int current = raw;
         float sf = PlaylistPopupUI.scale(ctx);
         int accent = PlaylistPopupUI.titleColor(isNightMode);
@@ -1992,12 +2036,19 @@ public class PlayerFragment extends BaseFloatFragment {
         for (int i = 0; i < STYLE_V2_NAMES.length; i++) {
             final int pick = i;
             list.addView(PlaylistPopupUI.item(ctx, STYLE_V2_NAMES[i], sf, isNightMode,
-                    i == current ? PlaylistPopupUI.STATE_SELECTED : PlaylistPopupUI.STATE_NORMAL,
+                    !randomMode && i == current ? PlaylistPopupUI.STATE_SELECTED : PlaylistPopupUI.STATE_NORMAL,
                     accent, v -> {
                         stylePickerPopup.dismiss();
-                        if (pick != current) switchToCoverStyle(STYLE_V2_VALUES[pick]);
+                        if (randomMode || pick != current) switchToCoverStyle(STYLE_V2_VALUES[pick]);
                     }));
         }
+        // 随机档：每次切歌自动换一档风格，列尾独立一项
+        list.addView(PlaylistPopupUI.item(ctx, "随机", sf, isNightMode,
+                randomMode ? PlaylistPopupUI.STATE_SELECTED : PlaylistPopupUI.STATE_NORMAL,
+                accent, v -> {
+                    stylePickerPopup.dismiss();
+                    if (!randomMode) switchToRandomCoverStyle();
+                }));
         PlaylistPopupUI.equalize(list);
         stylePickerPopup = new android.widget.PopupWindow();
         activePanel = showPlayerListPanel(stylePickerPopup, ctx, container, list, sf);
@@ -2007,7 +2058,24 @@ public class PlayerFragment extends BaseFloatFragment {
     private void switchToCoverStyle(int style) {
         coverStyle = style;
         requireContext().getSharedPreferences("theme", Context.MODE_PRIVATE).edit().putInt("cover_style", coverStyle).apply();
+        applyCoverStyleChange(true);
+    }
 
+    /** 启用随机档：prefs 只存记号值，立即抽一档生效（排除当前画面档） */
+    private void switchToRandomCoverStyle() {
+        int prev = effectiveCoverStyle();
+        coverStyle = COVER_STYLE_RANDOM;
+        requireContext().getSharedPreferences("theme", Context.MODE_PRIVATE).edit().putInt("cover_style", COVER_STYLE_RANDOM).apply();
+        randomizedStyle = pickRandomStyle(prev);
+        applyCoverStyleChange(true);
+    }
+
+    /**
+     * 风格生效公共段（手动选择/随机启用/切歌重抽共用）：
+     * 场景重排 + 频谱环类归位 + 背景联动，频谱规则与手工切换完全一致。
+     * reloadCover=false 时封面由调用方统一重载（切歌流程后续已 loadCover）。
+     */
+    private void applyCoverStyleChange(boolean reloadCover) {
         // 目标风格不适配环类频谱时（轮播无圆形封面可挂）：真值直接归位第一个频谱（竖条）。
         // 写 prefs + 全实例同步：不适配的风格内显示竖条；切回唱机看到的也是竖条（明确状态），
         // 用户再选环即可。不用降级跳档（跳到哪档不可控→"样式自己变"），不静默压制
@@ -2032,9 +2100,11 @@ public class PlayerFragment extends BaseFloatFragment {
         sceneLayout(getLayoutWidth(), getAvailableScreenHeight());
 
         // 重新加载封面
-        loadCover();
+        if (reloadCover) loadCover();
 
-        android.widget.Toast.makeText(requireContext(), styleNameOf(coverStyle),
+        String name = styleNameOf(coverStyle == COVER_STYLE_RANDOM ? randomizedStyle : coverStyle);
+        if (coverStyle == COVER_STYLE_RANDOM) name = "随机 · " + name;
+        android.widget.Toast.makeText(requireContext(), name,
                 android.widget.Toast.LENGTH_SHORT).show();
     }
 
