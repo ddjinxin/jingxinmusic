@@ -57,7 +57,8 @@ public class CarouselSlotLayoutManager extends RecyclerView.LayoutManager
     private double anchorPos = 0d;
     private double pendingCenter = Double.NaN;
 
-    /** 平滑滚动目标位置（挂载窗口临时外扩以让 Scroller 找到目标） */
+    /** 平滑滚动目标位置（挂载窗口临时外扩以让 Scroller 找到目标；滚动结束/用户接管时清）。
+     *  注意：不能在 Scroller.onStop 里清——onTargetFound 后立即 stop，减速滚动帧还没开始 */
     private int smoothTarget = RecyclerView.NO_POSITION;
 
     private SnapListener snapListener;
@@ -227,7 +228,24 @@ public class CarouselSlotLayoutManager extends RecyclerView.LayoutManager
         if (dx == 0 || itemWidth <= 0 || getChildCount() == 0) return 0;
         float step = sideStep();
         if (step <= 0f) return 0;
-        anchorPos += dx / (double) step;
+        if (smoothTarget != RecyclerView.NO_POSITION) {
+            // 程序平滑滚动：槽位非等距（近心区每槽 sideStep、外圈每槽 farStep-sideStep），
+            // 统一按 sideStep 换算会让远距滚动的像素积分≠几何距离，落点差若干槽——
+            // 落定回调误判为用户滑卡，随机切歌被二次切走（顺序播放距离近不暴露）。
+            // 改按目标项当前所在区段斜率分段换算，消费的像素积分恰好把目标送到正中。
+            float far = farStep() - step;
+            double remaining = dx;
+            while (Math.abs(remaining) > 0.5) {
+                double a = Math.abs(smoothTarget - anchorPos);
+                double slope = a <= 1d ? step : far;
+                if (slope <= 0d) break;
+                double chunk = Math.min(Math.abs(remaining), slope * 0.5);
+                anchorPos += chunk / slope * (remaining < 0 ? -1 : 1);
+                remaining -= chunk * (remaining < 0 ? -1 : 1);
+            }
+        } else {
+            anchorPos += dx / (double) step;
+        }
         if (dx != 0) scrolledSinceNotify = true;
         relayoutMounted();
         fillEdges(recycler);
@@ -285,7 +303,12 @@ public class CarouselSlotLayoutManager extends RecyclerView.LayoutManager
 
     @Override
     public void onScrollStateChanged(int state) {
-        if (state == RecyclerView.SCROLL_STATE_IDLE) notifySettled();
+        if (state == RecyclerView.SCROLL_STATE_IDLE) {
+            notifySettled();
+            smoothTarget = RecyclerView.NO_POSITION; // 减速滚动完成，换算回到基准斜率
+        } else if (state == RecyclerView.SCROLL_STATE_DRAGGING) {
+            smoothTarget = RecyclerView.NO_POSITION; // 用户接管（拖拽打断程序滚动）
+        }
     }
 
     /** 吸附/滚动停止且恰好停在整数位（或微差内）时通知一次；再次滚动后重新允许 */
@@ -328,12 +351,6 @@ public class CarouselSlotLayoutManager extends RecyclerView.LayoutManager
         @Override
         protected int calculateTimeForDeceleration(int dx) {
             return Math.min(1200, super.calculateTimeForDeceleration(dx));
-        }
-
-        @Override
-        protected void onStop() {
-            smoothTarget = RecyclerView.NO_POSITION;
-            super.onStop();
         }
     }
 

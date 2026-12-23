@@ -134,22 +134,43 @@ public class GalleryPageV2 extends StandardPageBase {
     /**
      * 重挂/重建后的自愈：先按播放服务的最新队列刷一次（能补上错过的切歌广播），
      * 队列尚未就绪（分屏重建时 bindService 回调未到）则短重试几次，就绪即止。
+     *
+     * 重挂后必须硬居中到当前播放曲（两个方向都做）：从全屏回画中画时方向、
+     * 尺寸、列表都可能没变，syncGalleryTo 的 smoothScroll 路径（按错位的
+     * nearestCenteredPosition 判定）不触发或被 setRequestSize 的刷新打断，
+     * 封面墙会带着全屏时代的轨道原点直接铺进小窗——中心对不上当前曲。
      */
     private void healRailOnAttach() {
         if (!pageActive || adapter == null) return;
         syncPlaylistPosition();
-        if (adapter.getRealCount() > 0) return;
+        // 已有数据：硬居中收尾，不依赖尺寸变化触发（syncPlaylistPosition 内
+        // setRequestSize 的 notifyDataSetChanged 可能晚于本次调用，centerAt
+        // 走 requestLayout 会并入同一帧，安全）。
+        if (adapter.getRealCount() > 0) {
+            hardCenterToCurrent();
+            return;
+        }
         retrySync(0);
     }
 
-    /** 队列晚到兑底：300ms×4 次，拿到列表即止（同歌词效果页分屏重建的重试窗口） */
+    /** 跨窗口重挂专用：两个方向都硬定位到当前播放曲（不走 smoothScroll） */
+    private void hardCenterToCurrent() {
+        if (layoutManager != null) layoutManager.centerAt(adapter.toLoopPosition(currentIndex));
+        if (layoutManagerL != null) layoutManagerL.centerAt(adapterL.toLoopPosition(currentIndex));
+    }
+
+    /** 队列晚到兑底：300ms×4 次，拿到列表即止（同歌词效果页分屏重建的重试窗口）。补灌成功同样硬居中 */
     private void retrySync(int attempt) {
         if (attempt >= 4 || !pageActive || gallery == null) return;
-        if (adapter != null && adapter.getRealCount() > 0) return;
+        if (adapter != null && adapter.getRealCount() > 0) {
+            hardCenterToCurrent();
+            return;
+        }
         gallery.postDelayed(() -> {
             if (!pageActive || adapter == null) return;
             syncPlaylistPosition();
-            retrySync(attempt + 1);
+            if (adapter.getRealCount() > 0) hardCenterToCurrent();
+            else retrySync(attempt + 1);
         }, 300L);
     }
 
@@ -253,6 +274,11 @@ public class GalleryPageV2 extends StandardPageBase {
         adapterL.update(playlist, idx);
         boolean sizeChanged = adapter.getLoopVersion() != lastLoopVersion;
         lastLoopVersion = adapter.getLoopVersion();
+        // 窗口尺寸可能已变（悬浮来回），先按最近一次几何落 item 尺寸，
+        // 保证随后 syncGalleryTo 的滚动/居中建立在正确 itemWidth 上
+        if (lastWidth > 0 && lastHeight > 0) {
+            applyGalleryGeometry(lastWidth, lastHeight);
+        }
         syncGalleryTo(false, idx, sizeChanged);
         syncGalleryTo(true, idx, sizeChanged);
         adapter.refreshSway();
@@ -277,6 +303,13 @@ public class GalleryPageV2 extends StandardPageBase {
             if (n > 0) {
                 delta = ((delta % n) + n) % n;
                 if (delta > n / 2) delta -= n;
+            }
+            // 重挂瞬态守卫：正在滚动（惯性/平滑滚动未停）时不 smoothScroll，
+            // 直接硬居中——它读到的中心是全屏旧轨道铺进小窗的瞬态值，
+            // 且平滑路径会被 setRequestSize 的刷新打断且不再恢复
+            if (rv.getScrollState() != RecyclerView.SCROLL_STATE_IDLE) {
+                lm.centerAt(a.toLoopPosition(idx));
+                return;
             }
             rv.smoothScrollToPosition(selected + delta);
         }

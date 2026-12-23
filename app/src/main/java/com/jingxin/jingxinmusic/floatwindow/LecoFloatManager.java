@@ -354,6 +354,18 @@ public class LecoFloatManager {
             // newWidth==oldWidth（横竖屏未变）不触发，导致页面保持全屏布局
             sendFloatLayoutRefreshBroadcast();
 
+            // 时序兑底：addView 异步生效，上面的广播可能在覆盖窗口真正
+            // attach（getWidth 可用）之前就被消费，PlayerFragment 读到
+            // rootLayout 的旧（全屏）尺寸——从全屏回画中画时 exactly 这样，
+            // 画廊封面墙会按全屏几何铺进小窗。post 到窗口完成首帧布局后再
+            // 发一次，保证最终几何裁决发生在真实悬浮尺寸可用之后
+            windowContainer.post(() -> {
+                if (isFloating.get() && windowContainer.getWindowToken() != null
+                        && windowContainer.getWidth() > 0) {
+                    sendFloatLayoutRefreshBroadcast();
+                }
+            });
+
             // 进入乐酷悬浮模式：关闭独立桌面悬浮窗
             try {
                 application.stopService(new Intent(application,

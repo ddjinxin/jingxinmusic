@@ -71,6 +71,11 @@ public class GalleryLayoutManager extends RecyclerView.LayoutManager
     /** 初始定位请求（首次布局后消费一次） */
     private int pendingCenter = RecyclerView.NO_POSITION;
 
+    /** 上一次布局时的内容区宽度/项宽/内容中心：识别"窗口尺寸变了、锚点没变"的重排 */
+    private int lastContentWidth = -1;
+    private int lastItemWidth = -1;
+    private int lastCenterX = -1;
+
     @Override
     public RecyclerView.LayoutParams generateDefaultLayoutParams() {
         return new RecyclerView.LayoutParams(
@@ -177,6 +182,19 @@ public class GalleryLayoutManager extends RecyclerView.LayoutManager
         resolveItemSize();
         if (itemWidth <= 0 || contentWidth() <= 0 || contentHeight() <= 0) return;
 
+        // 尺寸变化但无定位请求（乐酷分屏拖动分隔条改宽、画中画改高、车机窗口拉伸）：
+        // 轨道原点仍是旧几何算出来的，直接重铺会让居中封面偏离新内容中心（当前播放卡
+        // 不在正中）。横屏封面宽由屏高决定，宽度变化不触发页面 centerAt，这一路只能自己纠正。
+        // 保留"原居中点相对原点的轨道坐标"，换算到新几何下同一位置仍居中。
+        if (pendingCenter == RecyclerView.NO_POSITION && getChildCount() > 0
+                && lastContentWidth > 0 && lastItemWidth > 0
+                && (contentWidth() != lastContentWidth || itemWidth != lastItemWidth)) {
+            double trackAtCenter =
+                    (double) (lastCenterX - contentLeft() - originOffset) / lastItemWidth;
+            originOffset = (int) Math.round(
+                    contentCenterX() - contentLeft() - trackAtCenter * itemWidth);
+        }
+
         if (getChildCount() == 0 && pendingCenter == RecyclerView.NO_POSITION) {
             // 首帧/重挂/重建无定位请求：按页面给的当前播放位置居中（无注入才回落第 0 项）
             pendingCenter = centerProvider != null ? centerProvider.defaultCenterPosition() : 0;
@@ -194,17 +212,11 @@ public class GalleryLayoutManager extends RecyclerView.LayoutManager
             pendingCenter = RecyclerView.NO_POSITION;
         }
         relayoutFromOrigin(recycler);
+        // 记下本次几何：下次尺寸变化时据此把居中点搬到新中心
+        lastContentWidth = contentWidth();
+        lastItemWidth = itemWidth;
+        lastCenterX = contentCenterX();
         notifySelectedIfCentered();
-    }
-
-    /**
-     * 重排锚点：离内容区中心最近的子项位置。
-     * relayoutFromOrigin 会用"居中公式"按锚点重新铺开，因此这里只需给位置，
-     * 不需要反推 originOffset（旧偏移在 pendingCenter==NO_POSITION 且非首frame 的
-     * 场景下由布局公式重算，滚动连续性由 scrollHorizontallyBy 的增量路径保证）。
-     */
-    private int anchorFromChildren() {
-        return nearestCenteredPosition();
     }
 
     /**
@@ -248,6 +260,9 @@ public class GalleryLayoutManager extends RecyclerView.LayoutManager
     private void resetOrigin() {
         originPosition = 0;
         originOffset = 0;
+        lastContentWidth = -1;
+        lastItemWidth = -1;
+        lastCenterX = -1;
     }
 
     // ---- 滚动 ----
