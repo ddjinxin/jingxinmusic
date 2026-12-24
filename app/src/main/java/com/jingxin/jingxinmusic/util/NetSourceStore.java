@@ -163,6 +163,24 @@ public class NetSourceStore {
         delete("baidu");
     }
 
+    /** 确保存在洛雪源（净源管理页入口；脚本本体存 lx/ 独立存储，幂等） */
+    public void ensureLxSource() {
+        for (NetSource s : list()) {
+            if (s.isLx()) return;
+        }
+        NetSource s = new NetSource();
+        s.id = "lx";
+        s.name = "洛雪音源";
+        s.type = NetSource.TYPE_LX;
+        s.enabled = true;
+        upsert(s);
+    }
+
+    /** 删除洛雪源（连脚本库与直链缓存一起清） */
+    public void removeLxSource() {
+        delete("lx");
+    }
+
     public void setActiveId(String id) {
         if (id != null && get(id) != null) {
             prefs.edit().putString(KEY_ACTIVE, id).apply();

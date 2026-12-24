@@ -138,3 +138,9 @@
 # OkHttp / Okio - 库自带 consumer rules，仅需 dontwarn
 -dontwarn okhttp3.**
 -dontwarn okio.**
+
+# QuickJS JNI 回调：native 层按名反射调用 Java 方法（onJsPost/onJsCall），混淆即断
+-keepclasseswithmembers class com.jingxin.jingxinmusic.lx.LxQuickJs {
+    public void onJsPost(java.lang.String, java.lang.String);
+    public java.lang.String onJsCall(java.lang.String, java.lang.String);
+}

@@ -24,4 +24,10 @@ public class CloudItem {
         this.modified = modified;
         this.contentType = contentType;
     }
+
+    // ===== 富信息扩展（洛雪榜单等源用，普通云盘源为 null/0）=====
+    public String artist;        // 歌手
+    public String album;         // 专辑
+    public String coverUrl;      // 网络封面直链（http）
+    public long duration;        // 时长毫秒
 }

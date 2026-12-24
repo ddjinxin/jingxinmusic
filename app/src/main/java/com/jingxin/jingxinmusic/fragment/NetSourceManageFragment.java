@@ -88,10 +88,16 @@ public class NetSourceManageFragment extends BaseFloatFragment {
                     () -> ((HostActivity) requireActivity()).navigateTo(new NetSourceSettingsFragment(), true),
                     () -> ((HostActivity) requireActivity()).navigateTo(new Cloud189LoginFragment(), true),
                     () -> ((HostActivity) requireActivity()).navigateTo(new AliyunLoginFragment(), true),
-                    () -> ((HostActivity) requireActivity()).navigateTo(new BaiduLoginFragment(), true)
+                    () -> ((HostActivity) requireActivity()).navigateTo(new BaiduLoginFragment(), true),
+                    () -> {
+                        // 洛雪源：入口幂等建源；脚本管理/榜单在其专属页内
+                        NetSourceStore.getInstance(requireContext()).ensureLxSource();
+                        ((HostActivity) requireActivity()).navigateTo(
+                                new com.jingxin.jingxinmusic.fragment.LxSourceFragment(), true);
+                    }
             };
             String[] labels = {"WebDAV · 群晖/坚果云/AList", "天翼云盘 · 扫码登录",
-                    "阿里云盘 · 扫码登录", "百度网盘 · 扫码登录"};
+                    "阿里云盘 · 扫码登录", "百度网盘 · 扫码登录", "洛雪音源 · 脚本插件 + 酷我榜单"};
             for (int i = 0; i < labels.length; i++) {
                 final int idx = i;
                 list.addView(com.jingxin.jingxinmusic.ui.PlaylistPopupUI.item(ctx, labels[i], sf, night,
@@ -243,6 +249,10 @@ public class NetSourceManageFragment extends BaseFloatFragment {
                 }
             });
             ops.addView(btnEdit);
+        } else if (s.isLx()) {
+            Button btnLx = mkOp("管理", null, 0xFF2196F3);
+            btnLx.setOnClickListener(v -> openLxManage());
+            ops.addView(btnLx);
         } else {
             // 云盘源：右击"编辑"位置改为"重新扫码"——先清旧会话强制走完整扫码流程
             Button btnRelogin = mkOp("重新扫码", null, 0xFF2196F3);
@@ -272,9 +282,17 @@ public class NetSourceManageFragment extends BaseFloatFragment {
         head.addView(ops);
         row.addView(head);
 
-        // 第二行：地址摘要（WebDAV 显示根地址）
+        // 第二行：地址摘要（WebDAV 显示根地址；洛雪显示脚本状态）
         TextView tvUrl = new TextView(requireContext());
-        String url = s.isWebDav() ? s.rootUrl() : "";
+        String url;
+        if (s.isLx()) {
+            com.jingxin.jingxinmusic.lx.LxScriptStore lx =
+                    com.jingxin.jingxinmusic.lx.LxScriptStore.get(requireContext());
+            int n = lx.list().size();
+            url = n == 0 ? "未导入脚本 · 点击管理导入" : "已导入 " + n + " 个脚本 · 酷我榜单可用";
+        } else {
+            url = s.isWebDav() ? s.rootUrl() : "";
+        }
         tvUrl.setTextSize(13);
         tvUrl.setTextColor(textSecondary);
         tvUrl.setSingleLine(true);
@@ -282,7 +300,22 @@ public class NetSourceManageFragment extends BaseFloatFragment {
         tvUrl.setText(url);
         if (url == null || url.isEmpty()) tvUrl.setVisibility(View.GONE);
         row.addView(tvUrl);
+
+        // 洛雪源：整行可点进管理页（其余源维持原行为，防误触）
+        if (s.isLx()) {
+            row.setOnClickListener(v -> openLxManage());
+            row.setClickable(true);
+        }
         return row;
+    }
+
+    /** 洛雪源管理页入口（幂等建源，从列表/菜单两路进来都安全） */
+    private void openLxManage() {
+        NetSourceStore.getInstance(requireContext()).ensureLxSource();
+        if (getActivity() instanceof HostActivity) {
+            ((HostActivity) requireActivity()).navigateTo(
+                    new com.jingxin.jingxinmusic.fragment.LxSourceFragment(), true);
+        }
     }
 
     private void applyScalingIfNeeded() { /* sf 已由 applyScaling 维护 */ }
@@ -319,6 +352,13 @@ public class NetSourceManageFragment extends BaseFloatFragment {
                         com.jingxin.jingxinmusic.util.AliyunApi.clearSession(requireContext());
                     } else if (s.isBaidu()) {
                         com.jingxin.jingxinmusic.util.BaiduApi.clearSession(requireContext());
+                    } else if (s.isLx()) {
+                        // 洛雪源删除：脚本与沙箱一并清（重新添加时从空开始）
+                        for (com.jingxin.jingxinmusic.lx.LxScriptStore.ScriptInfo si
+                                : com.jingxin.jingxinmusic.lx.LxScriptStore.get(requireContext()).list()) {
+                            com.jingxin.jingxinmusic.lx.LxScriptStore.get(requireContext()).delete(si.fileName);
+                        }
+                        com.jingxin.jingxinmusic.lx.LxScriptRuntime.getInstance(requireContext()).reset();
                     }
                     NetSourceStore.getInstance(requireContext()).delete(s.id);
                     rebuildList();

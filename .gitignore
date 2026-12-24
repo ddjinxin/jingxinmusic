@@ -30,3 +30,6 @@ Thumbs.db
 
 # 临时文件
 .temp/
+
+# QuickJS NDK 构建产物
+app/.cxx/

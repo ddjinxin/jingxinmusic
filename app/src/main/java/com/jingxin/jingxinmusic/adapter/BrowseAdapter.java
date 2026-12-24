@@ -121,6 +121,7 @@ public class BrowseAdapter extends RecyclerView.Adapter<BrowseAdapter.ViewHolder
             if (item.biliFolderId > 0) return "bili|" + item.biliFolderId;
             return item.biliBvid != null ? "bili|" + item.biliBvid : null;
         }
+        if (item.source == Song.SOURCE_LX) return item.url != null ? "lx|" + item.url : null;
         if (item.source == Song.SOURCE_WEBDAV) return item.url != null ? "webdav|" + item.url : null;
         if (item.source == BrowseItem.SOURCE_PLAYLIST)
             return item.playlistId > 0 ? "pl|" + item.playlistId : null;
@@ -532,6 +533,18 @@ public class BrowseAdapter extends RecyclerView.Adapter<BrowseAdapter.ViewHolder
                                     context.getContentResolver().openInputStream(
                                             android.net.Uri.parse(item.song.albumArt))), 300);
                 } catch (Exception e) {
+                }
+            }
+
+            // 2.5 网络封面直链（洛雪榜单/电台同型）：http 直载，不走在线搜索等待
+            if (coverBitmap == null && item.song != null && item.song.coverUrl != null
+                    && item.song.coverUrl.startsWith("http")) {
+                try {
+                    Bitmap net = com.jingxin.jingxinmusic.util.HttpUtil.getBitmap(item.song.coverUrl);
+                    if (net != null && !net.isRecycled()) {
+                        coverBitmap = net;
+                    }
+                } catch (Exception ignored) {
                 }
             }
 

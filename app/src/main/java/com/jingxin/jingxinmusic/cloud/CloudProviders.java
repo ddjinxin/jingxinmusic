@@ -20,6 +20,7 @@ public final class CloudProviders {
         if (source.isCloud189()) return new Cloud189Provider(context, source);
         if (source.isAliyun()) return new AliyunProvider(context, source);
         if (source.isBaidu()) return new BaiduProvider(context, source);
+        if (source.isLx()) return new LxProvider(context, source);
         if (source.isWebDav()) return new WebDavProvider(source);
         return null;
     }

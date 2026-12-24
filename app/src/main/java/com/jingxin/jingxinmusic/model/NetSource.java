@@ -14,6 +14,7 @@ public class NetSource {
     public static final String TYPE_CLOUD189 = "cloud189";
     public static final String TYPE_ALIYUN = "aliyun";
     public static final String TYPE_BAIDU = "baidu";
+    public static final String TYPE_LX = "lx"; // 洛雪音源（脚本保存在 lx/ 独立存储）
 
     public String id;         // 稳定主键（"n"+时间戳；迁移源固定 "legacy"）
     public String name;       // 显示名（"群晖"、"天翼云盘"）
@@ -51,14 +52,22 @@ public class NetSource {
         return TYPE_BAIDU.equals(type);
     }
 
-    /** 是否云盘类源（非 WebDAV；后续阿里云盘等直接复用此判断） */
+    public boolean isLx() {
+        return TYPE_LX.equals(type);
+    }
+
+    /** 是否云盘类源（非 WebDAV；后续阿里云盘等直接复用此判断）；洛雪源非云盘，单独判 isLx() */
     public boolean isCloudDrive() {
-        return !isWebDav();
+        return !isWebDav() && !isLx();
     }
 
     public boolean isConfigured() {
         if (isWebDav()) {
             return serverUrl != null && !serverUrl.isEmpty() && serverUrl.startsWith("http");
+        }
+        if (isLx()) {
+            // 洛雪源：可用性取决于脚本是否已导入，由洛雪源页管理
+            return true;
         }
         // 云盘：会话有效性由各自 Provider 管理，这里恒可用（未登录时由浏览流程引导）
         return isCloudDrive();
