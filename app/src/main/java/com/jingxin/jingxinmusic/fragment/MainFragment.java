@@ -52,6 +52,8 @@ import com.jingxin.jingxinmusic.cloud.CloudItem;
 import com.jingxin.jingxinmusic.cloud.CloudProvider;
 import com.jingxin.jingxinmusic.cloud.CloudProviders;
 import com.jingxin.jingxinmusic.cloud.CloudRefs;
+import com.jingxin.jingxinmusic.cloud.LxProvider;
+import com.jingxin.jingxinmusic.lx.LxBoards;
 import com.jingxin.jingxinmusic.model.BrowseItem;
 import com.jingxin.jingxinmusic.model.Song;
 import com.jingxin.jingxinmusic.service.MusicPlayerService;
@@ -1274,6 +1276,21 @@ public class MainFragment extends BaseFloatFragment {
             navigateCloudTo(url);
             return;
         }
+        if (activeNetSource.isLx()) {
+            // 洛雪源：目录模式根=榜单列表，导航状态与其他云盘同型持久化
+            restoreWebDavNavState();
+            CloudProvider provider = CloudProviders.of(requireContext(), activeNetSource);
+            String rootRef = provider != null ? provider.root() : null;
+            String url = cloudCurrentUrl != null ? cloudCurrentUrl : rootRef;
+            if (cloudCurrentUrl != null && provider != null
+                    && !provider.isUnderRoot(cloudCurrentUrl)) {
+                cloudCurrentUrl = null;
+                cloudNavStack.clear();
+                url = rootRef;
+            }
+            navigateCloudTo(url);
+            return;
+        }
         if (activeNetSource.isWebDav()) {
             if (!activeNetSource.isConfigured()) {
                 activeNetSource = null;
@@ -1319,7 +1336,7 @@ public class MainFragment extends BaseFloatFragment {
         android.widget.LinearLayout list = new android.widget.LinearLayout(ctx);
         list.setOrientation(android.widget.LinearLayout.VERTICAL);
         String[] labels = {"WebDAV · 群晖/坚果云/AList", "天翼云盘 · 扫码登录",
-                "阿里云盘 · 扫码登录", "百度网盘 · 扫码登录"};
+                "阿里云盘 · 扫码登录", "百度网盘 · 扫码登录", "洛雪音源 · 脚本插件 + 酷我榜单"};
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             list.addView(com.jingxin.jingxinmusic.ui.PlaylistPopupUI.item(ctx, labels[i], sf, night,
@@ -1344,8 +1361,21 @@ public class MainFragment extends BaseFloatFragment {
                 ((HostActivity) requireActivity()).navigateTo(new Cloud189LoginFragment(), true);
             } else if (which == 2) {
                 ((HostActivity) requireActivity()).navigateTo(new AliyunLoginFragment(), true);
-            } else {
+            } else if (which == 3) {
                 ((HostActivity) requireActivity()).navigateTo(new BaiduLoginFragment(), true);
+            } else {
+                // 洛雪源：建源即切进云盘目录模式（44 榜单目录卡，点卡浏览）；
+                // 脚本导入/切换仍在源管理页的洛雪行（LxSourceFragment）
+                NetSourceStore store = NetSourceStore.getInstance(requireContext());
+                store.ensureLxSource();
+                NetSource lx = store.findByType(NetSource.TYPE_LX);
+                if (lx != null) {
+                    cloudNavStack.clear();
+                    cloudCurrentUrl = null;
+                    activeNetSource = lx;
+                    store.setActiveId(lx.id);
+                    loadWebDavItems();
+                }
             }
         }
     }
@@ -1384,6 +1414,7 @@ public class MainFragment extends BaseFloatFragment {
         final CloudProvider provider = activeNetSource != null
                 ? CloudProviders.of(requireContext(), activeNetSource) : null;
         final boolean isCloud = provider != null && activeNetSource.isCloudDrive();
+        final boolean isLx = provider != null && activeNetSource.isLx();
         // 冷启动恢复导航后先灌回持久化的目录名缓存，路径栏首显即为名称（而非数字）
         if (isCloud) provider.restoreLabels();
 
@@ -1398,6 +1429,16 @@ public class MainFragment extends BaseFloatFragment {
             String pending = buildCloudPathLabel(url);
             if (pending != null) tvBrowsePath.setText(pending);
         }
+        // 洛雪：根=「/ 洛雪音源」，榜单=「/ 洛雪音源 / 热歌榜」
+        if (isLx) {
+            String label = "/ " + (activeNetSource != null ? activeNetSource.name : "洛雪音源");
+            if (url != null && url.startsWith(LxProvider.BOARD_PREFIX)) {
+                String boardName = LxBoards.nameOf(
+                        url.substring(LxProvider.BOARD_PREFIX.length()));
+                label += " / " + (boardName != null ? boardName : "榜单");
+            }
+            tvBrowsePath.setText(label);
+        }
 
         webdavSetupArea.setVisibility(View.GONE);
         rvBrowse.setVisibility(View.GONE);
@@ -1408,8 +1449,11 @@ public class MainFragment extends BaseFloatFragment {
             String error = null;
             try {
                 if (provider == null) throw new java.io.IOException("未找到该网络音源");
+                long lxId = 9000000; // 洛雪歌曲 id 基准（webdav 用 1000000+，互不冲突）
                 for (CloudItem ci : provider.listDir(url)) {
-                    browseItems.add(netBrowseItem(ci.name, ci.path, ci.url,
+                    browseItems.add(isLx
+                            ? lxBrowseItem(ci, lxId++)
+                            : netBrowseItem(ci.name, ci.path, ci.url,
                             ci.isDirectory, ci.size, ci.modified, ci.contentType));
                 }
             } catch (Exception e) {
@@ -1451,6 +1495,35 @@ public class MainFragment extends BaseFloatFragment {
         return isDir
                 ? BrowseItem.directory(name, path, url, Song.SOURCE_WEBDAV)
                 : BrowseItem.webdavSong(name, path, url, size, modified, contentType);
+    }
+
+    /**
+     * 洛雪榜单项 → 浏览卡：目录=榜单目录卡，歌曲挂完整 Song
+     * （封面 URL + lx://kw/songmid 引用，播放/加歌单与 WebDAV 点歌同协议）
+     */
+    private static BrowseItem lxBrowseItem(CloudItem ci, long id) {
+        if (ci.isDirectory) {
+            return BrowseItem.directory(ci.name, ci.path, ci.url, Song.SOURCE_LX);
+        }
+        Song s = new Song();
+        s.id = id;
+        s.title = ci.name;
+        s.artist = ci.artist == null || ci.artist.isEmpty() ? "未知歌手" : ci.artist;
+        s.album = ci.album;
+        s.albumArt = ci.coverUrl; // 与 B站同型：封面网络直链双字段
+        s.coverUrl = ci.coverUrl;
+        s.duration = ci.duration;
+        s.displayName = s.artist + " - " + s.title;
+        s.sourceType = Song.SOURCE_LX;
+        s.filePath = ci.url; // lx://kw/songmid
+        BrowseItem item = new BrowseItem();
+        item.name = s.displayName;
+        item.path = ci.path;
+        item.url = ci.url;
+        item.isDirectory = false;
+        item.source = Song.SOURCE_LX;
+        item.song = s;
+        return item;
     }
 
     private void navigateCloudBack() {

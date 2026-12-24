@@ -163,6 +163,8 @@ public class MusicPlayerService extends Service {
     private static final int MAX_CONSECUTIVE_ERRORS = 3;
     // 瞬态错误（IO/解码器初始化类）重试一次，避免偶发失败被误判为格式不支持
     private boolean transientRetryUsed = false;
+    /** 洛雪直链失效重解析标记：已重解析过的那首歌的 filePath（防死循环，仅重解析一次） */
+    private String lxRelinkPath = null;
     /** 兜底播放中错误同歌重启标记（每首一次，播放成功重置；防无限重启） */
     private boolean fallbackInplayRetryUsed = false;
 
@@ -426,6 +428,24 @@ public class MusicPlayerService extends Service {
                     return;
                 }
                 transientRetryUsed = false;
+                // 洛雪直链被拒/瞬死（410/UnknownHost 等）：脚本二线后端经常吐死链，
+                // 清缓存重解析一次再来，两次都死才走常规失败流程
+                Song curSong0 = getCurrentSong();
+                if (curSong0 != null && curSong0.sourceType == Song.SOURCE_LX
+                        && curSong0.filePath != null && curSong0.filePath.startsWith("lx://")
+                        && !curSong0.filePath.equals(lxRelinkPath)) {
+                    lxRelinkPath = curSong0.filePath;
+                    String ref = curSong0.filePath;
+                    int sp = ref.indexOf('/', 5);
+                    if (sp > 0) {
+                        com.jingxin.jingxinmusic.lx.LxUrlCache.removeFor(
+                                ref.substring(5, sp), ref.substring(sp + 1));
+                    }
+                    Log.w(TAG, "洛雪直链失效，重解析: " + curSong0.title);
+                    playLxSong(curSong0, currentIndex);
+                    return;
+                }
+                lxRelinkPath = null;
                 // ExoPlayer 播放失败：尝试用 MediaPlayer 兜底（可能是 ALAC 等不支持的格式）
                 Song currentSong = getCurrentSong();
                 if (currentSong != null && !isFallbackMode) {
@@ -901,6 +921,14 @@ public class MusicPlayerService extends Service {
             return;
         }
 
+        // 洛雪源歌曲（feat/lx-source）：filePath 为 lx://平台/songId，沙箱脚本解析直链后播放
+        if (song.sourceType == Song.SOURCE_LX
+                || (song.filePath != null && song.filePath.startsWith("lx://"))) {
+            song.sourceType = Song.SOURCE_LX;
+            playLxSong(song, position);
+            return;
+        }
+
         // 云盘歌曲：filePath 为 scheme://id，按引用分发 Provider 异步解析短时效直链后播放
         if (CloudRefs.isCloudRef(song.filePath)) {
             playCloudSong(song, position);
@@ -1147,9 +1175,10 @@ public class MusicPlayerService extends Service {
             } catch (Throwable ignored) {}
 
         // 播放成功，重置连续错误计数和瞬态重试标记
-        consecutiveErrors = 0;
-        transientRetryUsed = false;
-        fallbackInplayRetryUsed = false;
+            consecutiveErrors = 0;
+            transientRetryUsed = false;
+            lxRelinkPath = null; // 换歌/成功起播重置洛雪重解析标记
+            fallbackInplayRetryUsed = false;
 
         logPlayHistory(song);
 
@@ -1223,6 +1252,87 @@ public class MusicPlayerService extends Service {
     /**
      * B站歌曲播放：异步获取音频流URL，然后用exoPlayer + requestHeaders播放
      */
+    // ========== 洛雪源歌曲（feat/lx-source） ==========
+
+    /**
+     * 洛雪：直链按音质偏好顺序逐档尝试（默认 320k 失败降 128k，与脚本声明能力取交集），
+     * 命中缓存直接起播；沙箱引擎在主线程，回调后复用 startCloudPlayback。
+     */
+    private void playLxSong(Song song, int position) {
+        final String ref = song.filePath; // lx://kw/songmid
+        final String source;
+        final String songmid;
+        if (ref != null && ref.startsWith("lx://")) {
+            String rest = ref.substring(5);
+            int slash = rest.indexOf('/');
+            source = slash > 0 ? rest.substring(0, slash) : "kw";
+            songmid = slash > 0 ? rest.substring(slash + 1) : rest;
+        } else {
+            source = "kw";
+            songmid = "";
+        }
+        if (songmid.isEmpty()) {
+            handlePlaybackError(song);
+            return;
+        }
+        biliFetching = true; // 复用取流防重入标记
+        final java.util.List<String> qualities =
+                com.jingxin.jingxinmusic.lx.LxScriptStore.get(this).qualityOrder();
+        resolveLxQuality(song, position, source, songmid, qualities, 0);
+    }
+
+    /** 逐音质递归：全部失败才判整曲失败（洛雪脚本失效时连跳 2 次即停，不耗满云盘的 MAX） */
+    private void resolveLxQuality(final Song song, final int position, final String source,
+                                  final String songmid, final java.util.List<String> qualities,
+                                  final int qi) {
+        if (qi >= qualities.size()) {
+            handler.post(() -> {
+                biliFetching = false;
+                consecutiveErrors++;
+                Log.w(TAG, "洛雪解析失败（全音质）: " + song.title + " source=" + source);
+                Intent errIntent = new Intent(ACTION_PLAY_STATE_CHANGED);
+                errIntent.setPackage(getPackageName());
+                errIntent.putExtra("play_error", true);
+                errIntent.putExtra("error_message", "洛雪音源解析失败，脚本可能已失效，可在音源管理页更换脚本");
+                sendBroadcast(errIntent);
+                if (consecutiveErrors <= 2) {
+                    playNext();
+                } else {
+                    handlePlaybackError(song);
+                }
+            });
+            return;
+        }
+        final String quality = qualities.get(qi);
+        final String cacheKey = lxCacheKey(source, songmid, quality);
+        String cached = com.jingxin.jingxinmusic.lx.LxUrlCache.get(cacheKey);
+        if (cached != null) {
+            handler.post(() -> startCloudPlayback(song, cached, position, java.util.Collections.emptyMap()));
+            return;
+        }
+        com.jingxin.jingxinmusic.lx.LxScriptRuntime.getInstance(this).resolveMusicUrl(
+                source, songmid, quality,
+                song.title, song.artist, song.album,
+                song.duration > 0 ? song.duration / 1000 : 0, // 洛雪口径：秒
+                (url, error) -> {
+                    if (url != null) {
+                        com.jingxin.jingxinmusic.lx.LxUrlCache.put(cacheKey, url);
+                        com.jingxin.jingxinmusic.lx.LxScriptRuntime.getInstance(this).scheduleIdleDestroy();
+                        biliFetching = false;
+                        startCloudPlayback(song, url, position, java.util.Collections.emptyMap());
+                    } else {
+                        Log.d(TAG, "洛雪降档: " + song.title + " " + quality + " → "
+                                + (qi + 1 < qualities.size() ? qualities.get(qi + 1) : "无") + " (" + error + ")");
+                        resolveLxQuality(song, position, source, songmid, qualities, qi + 1);
+                    }
+                });
+    }
+
+    private String lxCacheKey(String source, String songmid, String quality) {
+        String script = com.jingxin.jingxinmusic.lx.LxScriptStore.get(this).getActive();
+        return (script == null ? "" : script) + "|" + source + "|" + songmid + "|" + quality;
+    }
+
     /**
      * 云盘歌曲：按引用取 Provider，异步解析短时效直链（Provider 内部负责会话续期），
      * 拿到后用带该源 UA/Referer 的专用 MediaSource 播放（与 B 站同型）。
