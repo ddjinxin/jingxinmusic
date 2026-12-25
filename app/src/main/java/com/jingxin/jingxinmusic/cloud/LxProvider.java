@@ -2,8 +2,11 @@ package com.jingxin.jingxinmusic.cloud;
 
 import android.content.Context;
 
+import com.jingxin.jingxinmusic.lx.LxBoardSong;
 import com.jingxin.jingxinmusic.lx.LxBoards;
 import com.jingxin.jingxinmusic.lx.LxKuwoApi;
+import com.jingxin.jingxinmusic.lx.LxScriptStore;
+import com.jingxin.jingxinmusic.lx.LxWyApi;
 import com.jingxin.jingxinmusic.model.NetSource;
 
 import java.io.IOException;
@@ -11,23 +14,36 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 洛雪音源 Provider：并入云盘目录模式，与其他云盘完全同型。
- * 根目录 = 44 个酷我榜单目录卡；进目录 = 前 100 首歌曲卡（带封面/歌手/时长）。
- * 直链播放不走本类：歌曲引用 lx://kw/songmid 由 MusicPlayerService 沙箱解析。
+ * 根 = 平台目录卡（酷我 / 网易云…，按当前脚本握手能力过滤）；
+ * 平台 = 推荐歌单目录卡 + 该平台榜单目录卡；
+ * 歌单/榜单 = 前 100 首歌曲卡（带封面/歌手/时长）。
+ * 直链播放不走本类：歌曲引用 lx://{source}/{songmid} 由 MusicPlayerService 沙箱解析。
  */
 public class LxProvider implements CloudProvider {
 
     public static final String ROOT = "lx://boards";
-    public static final String BOARD_PREFIX = "lx://board/";
+    public static final String PLATFORM_PREFIX = "lx://src/";   // lx://src/{source}
+    public static final String REC_PREFIX = "lx://rec/";        // lx://rec/{source} 推荐歌单列表
+    public static final String PLAYLIST_PREFIX = "lx://pl/";    // lx://pl/{source}/{id} 歌单歌曲
+    public static final String BOARD_PREFIX = "lx://board/";    // lx://board/{source}/{bangid}
 
-    /** 板单内容进程内缓存：榜单数据天级变化，重复进出秒回不重打加密请求 */
-    private static final Map<String, List<LxKuwoApi.BoardSong>> boardCache = new HashMap<>();
+    private static final int REC_LIMIT = 20;
 
+    /** 歌曲缓存：歌单天级变化，重复进出秒回；key = source|board:{id} / source|pl:{id} */
+    private static final Map<String, List<LxBoardSong>> songCache = new HashMap<>();
+    /** 推荐歌单缓存 + 歌单名（路径栏用），进程内有效 */
+    private static final Map<String, List<LxWyApi.Playlist>> recCache = new HashMap<>();
+    private static final Map<String, String> playlistNames = new HashMap<>();
+
+    private final Context ctx;
     private final NetSource src;
 
     public LxProvider(Context context, NetSource source) {
+        this.ctx = context.getApplicationContext();
         this.src = source;
     }
 
@@ -48,43 +64,144 @@ public class LxProvider implements CloudProvider {
 
     @Override
     public List<CloudItem> listDir(String ref) throws IOException {
-        if (ref == null || ROOT.equals(ref)) {
-            List<CloudItem> out = new ArrayList<>(LxBoards.BOARDS.length);
-            for (LxBoards.Board b : LxBoards.BOARDS) {
-                out.add(new CloudItem(b.name, b.id, BOARD_PREFIX + b.bangid,
-                        true, 0, 0, null));
-            }
-            return out;
-        }
-        if (ref.startsWith(BOARD_PREFIX)) {
-            String bangid = ref.substring(BOARD_PREFIX.length());
-            List<LxKuwoApi.BoardSong> songs;
-            synchronized (boardCache) {
-                songs = boardCache.get(bangid);
-            }
-            if (songs == null) {
-                try {
-                    songs = LxKuwoApi.getBoard(bangid);
-                } catch (Exception e) {
-                    throw new IOException(e.getMessage() != null ? e.getMessage() : "榜单加载失败");
-                }
-                synchronized (boardCache) {
-                    boardCache.put(bangid, songs);
-                }
-            }
-            List<CloudItem> out = new ArrayList<>(songs.size());
-            for (LxKuwoApi.BoardSong s : songs) {
-                CloudItem it = new CloudItem(s.name, s.songmid,
-                        "lx://kw/" + s.songmid, false, 0, 0, "audio/mpeg");
-                it.artist = s.artist;
-                it.album = s.album;
-                it.coverUrl = s.pic;
-                it.duration = s.durationMs;
-                out.add(it);
-            }
-            return out;
-        }
+        if (ref == null || ROOT.equals(ref)) return listPlatforms();
+        if (ref.startsWith(PLATFORM_PREFIX)) return listBoards(ref.substring(PLATFORM_PREFIX.length()));
+        if (ref.startsWith(REC_PREFIX)) return listRecommended(ref.substring(REC_PREFIX.length()));
+        if (ref.startsWith(PLAYLIST_PREFIX)) return listPlaylistSongs(ref.substring(PLAYLIST_PREFIX.length()));
+        if (ref.startsWith(BOARD_PREFIX)) return listBoardSongs(ref.substring(BOARD_PREFIX.length()));
         throw new IOException("未知的洛雪目录");
+    }
+
+    /** 根：平台目录。当前脚本握手声明支持的平台才露出；尚无快照（未握手过）时全露出 */
+    private List<CloudItem> listPlatforms() {
+        Set<String> supported = LxScriptStore.get(ctx).supportedSources();
+        List<CloudItem> out = new ArrayList<>(LxBoards.PLATFORMS.length);
+        for (LxBoards.Platform p : LxBoards.PLATFORMS) {
+            if (!supported.isEmpty() && !supported.contains(p.source)) continue;
+            out.add(new CloudItem(p.name, p.source, PLATFORM_PREFIX + p.source,
+                    true, 0, 0, null));
+        }
+        // 脚本仅支持未列入清单的平台（极少见）：兜底露出酷我，避免根目录空白
+        if (out.isEmpty()) {
+            LxBoards.Platform kw = LxBoards.platformOf(LxBoards.DEFAULT_SOURCE);
+            out.add(new CloudItem(kw.name, kw.source, PLATFORM_PREFIX + kw.source,
+                    true, 0, 0, null));
+        }
+        return out;
+    }
+
+    /** 平台：推荐歌单（网易云）+ 该平台榜单目录卡 */
+    private List<CloudItem> listBoards(String source) throws IOException {
+        LxBoards.Platform p = LxBoards.platformOf(source);
+        if (p == null) throw new IOException("未知平台：" + source);
+        List<CloudItem> out = new ArrayList<>(p.boards.length + 1);
+        if (LxBoards.hasRecommend(source)) {
+            out.add(new CloudItem(LxBoards.REC_NAME, source, REC_PREFIX + source, true, 0, 0, null));
+        }
+        for (LxBoards.Board b : p.boards) {
+            out.add(new CloudItem(b.name, b.bangid,
+                    BOARD_PREFIX + b.source + "/" + b.bangid, true, 0, 0, null));
+        }
+        return out;
+    }
+
+    /** 推荐歌单：歌单卡（名称 + 播放量），点进去复用 playlist/detail */
+    private List<CloudItem> listRecommended(String source) throws IOException {
+        if (!LxBoards.hasRecommend(source)) throw new IOException("该平台暂无推荐歌单");
+        String key = source + "|rec";
+        List<LxWyApi.Playlist> list;
+        synchronized (recCache) {
+            list = recCache.get(key);
+        }
+        if (list == null) {
+            try {
+                list = LxWyApi.getRecommendedPlaylists(REC_LIMIT);
+            } catch (Exception e) {
+                throw new IOException(e.getMessage() != null ? e.getMessage() : "推荐歌单加载失败");
+            }
+            synchronized (recCache) {
+                recCache.put(key, list);
+            }
+        }
+        List<CloudItem> out = new ArrayList<>(list.size());
+        for (LxWyApi.Playlist pl : list) {
+            playlistNames.put(source + "|" + pl.id, pl.name);
+            String label = pl.playCount > 0 ? pl.name + "（" + playCount(pl.playCount) + "）" : pl.name;
+            out.add(new CloudItem(label, pl.id, PLAYLIST_PREFIX + source + "/" + pl.id,
+                    true, 0, 0, null));
+        }
+        return out;
+    }
+
+    /** 歌单歌曲：与榜单同一接口，只是 id 换成歌单 id */
+    private List<CloudItem> listPlaylistSongs(String rest) throws IOException {
+        String source = LxBoards.DEFAULT_SOURCE;
+        String id = rest;
+        int slash = rest.indexOf('/');
+        if (slash > 0) {
+            source = rest.substring(0, slash);
+            id = rest.substring(slash + 1);
+        }
+        return songItems(source, id, true);
+    }
+
+    /** 榜单歌曲。ref 兼容老格式 lx://board/{bangid}（无平台段按酷我） */
+    private List<CloudItem> listBoardSongs(String rest) throws IOException {
+        String source = LxBoards.DEFAULT_SOURCE;
+        String bangid = rest;
+        int slash = rest.indexOf('/');
+        if (slash > 0) {
+            source = rest.substring(0, slash);
+            bangid = rest.substring(slash + 1);
+        }
+        return songItems(source, bangid, false);
+    }
+
+    private List<CloudItem> songItems(String source, String id, boolean playlist) throws IOException {
+        String key = source + "|" + (playlist ? "pl:" : "board:") + id;
+        List<LxBoardSong> songs;
+        synchronized (songCache) {
+            songs = songCache.get(key);
+        }
+        if (songs == null) {
+            try {
+                songs = fetchSongs(source, id);
+            } catch (Exception e) {
+                throw new IOException(e.getMessage() != null ? e.getMessage() : "加载失败");
+            }
+            synchronized (songCache) {
+                songCache.put(key, songs);
+            }
+        }
+        List<CloudItem> out = new ArrayList<>(songs.size());
+        for (LxBoardSong s : songs) {
+            CloudItem it = new CloudItem(s.name, s.songmid,
+                    "lx://" + s.source + "/" + s.songmid, false, 0, 0, "audio/mpeg");
+            it.artist = s.artist;
+            it.album = s.album;
+            it.coverUrl = s.pic;
+            it.duration = s.durationMs;
+            out.add(it);
+        }
+        return out;
+    }
+
+    private static List<LxBoardSong> fetchSongs(String source, String id) throws Exception {
+        if ("wy".equals(source)) return LxWyApi.getBoard(id);
+        return LxKuwoApi.getBoard(id); // 默认酷我；后续 kg/tx/mg 在此分派
+    }
+
+    /** 播放量展示：过万按「x.x万」收边 */
+    private static String playCount(long n) {
+        if (n >= 10000) return String.format("%.1f万", n / 10000f);
+        return String.valueOf(n);
+    }
+
+    /** 歌单名（路径栏用，推荐歌单列表加载后才有） */
+    public static String playlistNameOf(String source, String id) {
+        synchronized (playlistNames) {
+            return playlistNames.get(source + "|" + id);
+        }
     }
 
     /** 直链由脚本沙箱（LxScriptRuntime）解析，浏览层不会调到这里；仅为满足接口 */
@@ -106,8 +223,24 @@ public class LxProvider implements CloudProvider {
     @Override
     public String nameOf(String ref) {
         if (ref == null) return null;
+        if (ref.startsWith(PLATFORM_PREFIX)) {
+            return LxBoards.platformName(ref.substring(PLATFORM_PREFIX.length()));
+        }
+        if (ref.startsWith(REC_PREFIX)) return LxBoards.REC_NAME;
+        if (ref.startsWith(PLAYLIST_PREFIX)) {
+            String rest = ref.substring(PLAYLIST_PREFIX.length());
+            int slash = rest.indexOf('/');
+            String source = slash > 0 ? rest.substring(0, slash) : LxBoards.DEFAULT_SOURCE;
+            String id = slash > 0 ? rest.substring(slash + 1) : rest;
+            String name = playlistNameOf(source, id);
+            return name != null ? name : "歌单";
+        }
         if (ref.startsWith(BOARD_PREFIX)) {
-            return LxBoards.nameOf(ref.substring(BOARD_PREFIX.length()));
+            String rest = ref.substring(BOARD_PREFIX.length());
+            int slash = rest.indexOf('/');
+            return slash > 0
+                    ? LxBoards.boardName(rest.substring(0, slash), rest.substring(slash + 1))
+                    : LxBoards.boardNameLegacy(rest);
         }
         return ROOT.equals(ref) ? rootLabel() : null;
     }

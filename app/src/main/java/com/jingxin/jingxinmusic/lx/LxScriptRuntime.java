@@ -103,6 +103,23 @@ public final class LxScriptRuntime {
     }
 
     /**
+     * 握手成功后把“可播平台”快照落盘（目录层据此决定露出哪些平台卡，不必等引擎常驻）。
+     * 判定：该平台声明了至少一档音质即视为可播（actions 已由沙箱按 musicUrl/lyric/pic 交集过滤）。
+     */
+    private void saveSupportedSources() {
+        if (capabilities == null || loadedScriptFile == null) return;
+        java.util.List<String> ok = new java.util.ArrayList<>();
+        java.util.Iterator<String> it = capabilities.keys();
+        while (it.hasNext()) {
+            String s = it.next();
+            JSONObject src = capabilities.optJSONObject(s);
+            JSONArray q = src == null ? null : src.optJSONArray("qualitys");
+            if (q != null && q.length() > 0) ok.add(s);
+        }
+        LxScriptStore.get(appCtx).setSupportedSources(loadedScriptFile, ok);
+    }
+
+    /**
      * 解析直链：自动确保脚本加载+握手完成后下发请求；回调在主线程。
      * url 非空即成功；error 为给用户的失败原因。
      * musicInfo 全字段下发（songmid/name/singer/albumName/interval）：
@@ -337,6 +354,7 @@ public final class LxScriptRuntime {
                     capabilities = d.optJSONObject("sources");
                     state = STATE_READY;
                     Log.i(TAG, "握手成功: " + (capabilities != null ? capabilities.keys() : "?"));
+                    saveSupportedSources();
                 } else {
                     state = STATE_FAILED;
                     stateError = "脚本握手失败（inited 缺少 sources）";

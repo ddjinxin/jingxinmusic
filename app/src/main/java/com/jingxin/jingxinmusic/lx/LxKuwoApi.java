@@ -2,8 +2,6 @@ package com.jingxin.jingxinmusic.lx;
 
 import android.util.Log;
 
-import com.jingxin.jingxinmusic.model.Song;
-
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -25,7 +23,7 @@ import okhttp3.ResponseBody;
  * 酷我榜单纯联网实现（列表层，与洛雪插件无关）。
  * 加密协议对齐洛雪 desktop musicSdk/kw/util.js 的 wbdCrypto：
  * AES-128-ECB 固定密钥 + MD5(appId+data+time) 大写签名，响应为 base64(URI编码) 密文。
- * 播放直链由脚本沙箱（LxScriptRuntime）解析，本类只产出 SOURCE_LX 歌曲（filePath=lx://kw/songmid）。
+ * 播放直链由脚本沙箱（LxScriptRuntime）解析，本类只产出榜单歌曲（filePath=lx://kw/songmid）。
  */
 public final class LxKuwoApi {
 
@@ -37,40 +35,6 @@ public final class LxKuwoApi {
             (byte) 57, (byte) 68, (byte) 45, (byte) 114,
             (byte) 221, (byte) 94, (byte) 140, (byte) 228};
     private static final int PAGE_SIZE = 100;
-
-    /** 榜单歌曲（精简字段：解析直链只需 songmid，其余为展示/兜底用） */
-    public static final class BoardSong {
-        public final String songmid;
-        public final String name;
-        public final String artist;
-        public final String album;
-        public final String pic;
-        public final long durationMs; // 原始为秒，转毫秒
-
-        BoardSong(String songmid, String name, String artist, String album, String pic, long durationMs) {
-            this.songmid = songmid;
-            this.name = name;
-            this.artist = artist;
-            this.album = album;
-            this.pic = pic;
-            this.durationMs = durationMs;
-        }
-
-        /** 转统一 Song：filePath = lx://kw/songmid，进队列后一切复用原生链路 */
-        public Song toSong(long id) {
-            Song s = new Song();
-            s.id = id;
-            s.title = name;
-            s.artist = artist == null || artist.isEmpty() ? "未知歌手" : artist;
-            s.album = album;
-            s.albumArt = (pic != null && pic.startsWith("http")) ? pic : null;
-            s.duration = durationMs;
-            s.displayName = s.artist + " - " + name;
-            s.sourceType = Song.SOURCE_LX;
-            s.filePath = "lx://kw/" + songmid;
-            return s;
-        }
-    }
 
     private static volatile OkHttpClient client;
 
@@ -89,7 +53,7 @@ public final class LxKuwoApi {
     }
 
     /** 拉取指定榜单第一页（车机一期够用；翻页接口同型，二期接入） */
-    public static List<BoardSong> getBoard(String bangid) throws Exception {
+    public static List<LxBoardSong> getBoard(String bangid) throws Exception {
         JSONObject body = new JSONObject();
         body.put("uid", "");
         body.put("devId", "");
@@ -115,14 +79,14 @@ public final class LxKuwoApi {
             JSONArray musiclist = data.optJSONObject("data") == null ? null
                     : data.optJSONObject("data").optJSONArray("musiclist");
             if (musiclist == null) throw new Exception("榜单数据为空");
-            List<BoardSong> out = new ArrayList<>(musiclist.length());
+            List<LxBoardSong> out = new ArrayList<>(musiclist.length());
             for (int i = 0; i < musiclist.length(); i++) {
                 JSONObject it = musiclist.optJSONObject(i);
                 if (it == null) continue;
                 String mid = String.valueOf(it.opt("id"));
                 if (mid == null || mid.isEmpty() || "null".equals(mid)) continue;
-                out.add(new BoardSong(
-                        mid,
+                out.add(new LxBoardSong(
+                        "kw", mid,
                         decodeName(it.optString("name", "")),
                         decodeName(it.optString("artist", "")),
                         decodeName(it.optString("album", "")),

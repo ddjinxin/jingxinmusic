@@ -1336,7 +1336,7 @@ public class MainFragment extends BaseFloatFragment {
         android.widget.LinearLayout list = new android.widget.LinearLayout(ctx);
         list.setOrientation(android.widget.LinearLayout.VERTICAL);
         String[] labels = {"WebDAV · 群晖/坚果云/AList", "天翼云盘 · 扫码登录",
-                "阿里云盘 · 扫码登录", "百度网盘 · 扫码登录", "洛雪音源 · 脚本插件 + 酷我榜单"};
+                "阿里云盘 · 扫码登录", "百度网盘 · 扫码登录", "洛雪音源 · 脚本插件 + 多平台榜单"};
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             list.addView(com.jingxin.jingxinmusic.ui.PlaylistPopupUI.item(ctx, labels[i], sf, night,
@@ -1364,7 +1364,7 @@ public class MainFragment extends BaseFloatFragment {
             } else if (which == 3) {
                 ((HostActivity) requireActivity()).navigateTo(new BaiduLoginFragment(), true);
             } else {
-                // 洛雪源：建源即切进云盘目录模式（44 榜单目录卡，点卡浏览）；
+                // 洛雪源：建源即切进云盘目录模式（平台 → 榜单 → 歌曲，两级目录）；
                 // 脚本导入/切换仍在源管理页的洛雪行（LxSourceFragment）
                 NetSourceStore store = NetSourceStore.getInstance(requireContext());
                 store.ensureLxSource();
@@ -1429,13 +1429,35 @@ public class MainFragment extends BaseFloatFragment {
             String pending = buildCloudPathLabel(url);
             if (pending != null) tvBrowsePath.setText(pending);
         }
-        // 洛雪：根=「/ 洛雪音源」，榜单=「/ 洛雪音源 / 热歌榜」
+        // 洛雪：根=「/ 洛雪音源」，平台=「/ 洛雪音源 / 网易云音乐」，榜单再加一级
         if (isLx) {
             String label = "/ " + (activeNetSource != null ? activeNetSource.name : "洛雪音源");
-            if (url != null && url.startsWith(LxProvider.BOARD_PREFIX)) {
-                String boardName = LxBoards.nameOf(
-                        url.substring(LxProvider.BOARD_PREFIX.length()));
-                label += " / " + (boardName != null ? boardName : "榜单");
+            if (url != null && url.startsWith(LxProvider.PLATFORM_PREFIX)) {
+                label += " / " + LxBoards.platformName(url.substring(LxProvider.PLATFORM_PREFIX.length()));
+            } else if (url != null && url.startsWith(LxProvider.REC_PREFIX)) {
+                label += " / " + LxBoards.platformName(url.substring(LxProvider.REC_PREFIX.length()))
+                        + " / " + LxBoards.REC_NAME;
+            } else if (url != null && url.startsWith(LxProvider.PLAYLIST_PREFIX)) {
+                String rest = url.substring(LxProvider.PLAYLIST_PREFIX.length());
+                int slash = rest.indexOf('/');
+                String source = slash > 0 ? rest.substring(0, slash) : LxBoards.DEFAULT_SOURCE;
+                String pid = slash > 0 ? rest.substring(slash + 1) : rest;
+                String plName = LxProvider.playlistNameOf(source, pid);
+                label += " / " + LxBoards.platformName(source)
+                        + " / " + (plName != null ? plName : "歌单");
+            } else if (url != null && url.startsWith(LxProvider.BOARD_PREFIX)) {
+                String rest = url.substring(LxProvider.BOARD_PREFIX.length());
+                int slash = rest.indexOf('/');
+                String source = LxBoards.DEFAULT_SOURCE;
+                String bangid = rest;
+                if (slash > 0) {
+                    source = rest.substring(0, slash);
+                    bangid = rest.substring(slash + 1);
+                }
+                String boardName = slash > 0
+                        ? LxBoards.boardName(source, bangid) : LxBoards.boardNameLegacy(bangid);
+                label += " / " + LxBoards.platformName(source)
+                        + " / " + (boardName != null ? boardName : "榜单");
             }
             tvBrowsePath.setText(label);
         }

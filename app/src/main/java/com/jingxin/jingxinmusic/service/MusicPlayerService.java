@@ -1276,8 +1276,16 @@ public class MusicPlayerService extends Service {
             return;
         }
         biliFetching = true; // 复用取流防重入标记
-        final java.util.List<String> qualities =
+        // 音质档按平台取交集（脚本对 wy 常只声明 128k/320k，划到 flac 只会白等一轮）
+        final java.util.List<String> order =
                 com.jingxin.jingxinmusic.lx.LxScriptStore.get(this).qualityOrder();
+        final com.jingxin.jingxinmusic.lx.LxScriptRuntime rt =
+                com.jingxin.jingxinmusic.lx.LxScriptRuntime.getInstance(this);
+        final java.util.List<String> qualities = new java.util.ArrayList<>();
+        for (String q : order) {
+            if (rt.supports(source, q)) qualities.add(q);
+        }
+        if (qualities.isEmpty()) qualities.addAll(order); // 尚未握手：不预筛，交给运行时逐档降
         resolveLxQuality(song, position, source, songmid, qualities, 0);
     }
 

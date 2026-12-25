@@ -22,6 +22,7 @@ public final class LxScriptStore {
     private static final String KEY_ACTIVE = "active_script";
     private static final String KEY_QUALITY = "quality_pref"; // "320k"（默认，失败降128k）/ "128k"
     private static final String KEY_MIGRATED = "migrated_builtin";
+    private static final String KEY_SOURCES = "script_sources"; // "脚本文件|kw,wy" 握手能力快照
     private static final long MAX_SCRIPT_BYTES = 5 * 1024 * 1024;
 
     /** 脚本元信息（解析头部注释声明，不执行脚本） */
@@ -152,6 +153,38 @@ public final class LxScriptStore {
     }
 
     // ===== 内部 =====
+
+    /**
+     * 保存当前脚本握手声明的可播平台（目录层据此过滤平台卡）。
+     * 以脚本文件名为键：切脚本后旧快照自动失效，回到“未知则全露”
+     */
+    public void setSupportedSources(String scriptFile, List<String> sources) {
+        StringBuilder sb = new StringBuilder();
+        for (String s : sources) {
+            if (s == null || s.isEmpty()) continue;
+            if (sb.length() > 0) sb.append(',');
+            sb.append(s);
+        }
+        if (scriptFile == null || sb.length() == 0) {
+            prefs().edit().remove(KEY_SOURCES).apply();
+            return;
+        }
+        prefs().edit().putString(KEY_SOURCES, scriptFile + "|" + sb).apply();
+    }
+
+    /** 当前启用脚本声明支持的平台；无快照或快照不属于当前脚本时返回空集（调用方按“未知”处理） */
+    public java.util.Set<String> supportedSources() {
+        java.util.Set<String> out = new java.util.LinkedHashSet<>();
+        String active = getActive();
+        String v = prefs().getString(KEY_SOURCES, null);
+        if (active == null || v == null) return out;
+        int bar = v.indexOf('|');
+        if (bar < 0 || !v.substring(0, bar).equals(active)) return out;
+        for (String s : v.substring(bar + 1).split(",")) {
+            if (!s.isEmpty()) out.add(s);
+        }
+        return out;
+    }
 
     private SharedPreferences prefs() {
         return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
