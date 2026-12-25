@@ -76,9 +76,22 @@ public final class LxBoards {
         wy("71385702", "ACG榜"), wy("5059633707", "摇滚榜"), wy("5059661515", "民谣榜"),
     };
 
+    private static Board kg(String bangid, String name) {
+        return new Board("kg", bangid, name);
+    }
+
+    /** 酷狗 12 主榜（对齐洛雪 kg leaderboard list 的主打顺序） */
+    private static final Board[] KG_BOARDS = {
+        kg("8888", "TOP500"), kg("23784", "网络榜"), kg("6666", "飙升榜"),
+        kg("21101", "分享榜"), kg("33164", "纯音乐榜"), kg("33161", "古风榜"),
+        kg("33165", "粤语榜"), kg("33166", "欧美榜"), kg("33160", "电音榜"),
+        kg("24971", "DJ热歌榜"), kg("44412", "说唱先锋榜"), kg("52144", "抖音热歌榜"),
+    };
+
     public static final Platform[] PLATFORMS = {
         new Platform("kw", "酷我音乐", KW_BOARDS),
         new Platform("wy", "网易云音乐", WY_BOARDS),
+        new Platform("kg", "酷狗音乐", KG_BOARDS),
     };
 
     /** 默认平台（脚本能力缺失时的兜底） */

@@ -30,4 +30,5 @@ public class CloudItem {
     public String album;         // 专辑
     public String coverUrl;      // 网络封面直链（http）
     public long duration;        // 时长毫秒
+    public String lxHash;        // 洛雪酷狗源专用：kg hash（脚本后端取链优先用）
 }

@@ -1533,6 +1533,7 @@ public class MainFragment extends BaseFloatFragment {
         s.artist = ci.artist == null || ci.artist.isEmpty() ? "未知歌手" : ci.artist;
         s.album = ci.album;
         s.albumArt = ci.coverUrl; // 与 B站同型：封面网络直链双字段
+        s.lxHash = ci.lxHash;
         s.coverUrl = ci.coverUrl;
         s.duration = ci.duration;
         s.displayName = s.artist + " - " + s.title;

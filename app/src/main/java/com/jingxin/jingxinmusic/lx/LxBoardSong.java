@@ -15,6 +15,8 @@ public final class LxBoardSong {
     public final String album;
     public final String pic;
     public final long durationMs;
+    /** 酷狗 hash（32 位取链标识）：杰翔等脚本的 kg 后端优先用它取链，缺了会退化用 songmid 导致失败 */
+    public String hash;
 
     public LxBoardSong(String source, String songmid, String name, String artist,
                        String album, String pic, long durationMs) {

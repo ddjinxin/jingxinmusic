@@ -126,8 +126,8 @@ public final class LxScriptRuntime {
      * 大量脚本按歌名搜索或向后端要元数据，只发 songmid 会直接 PARAM_ERROR（豆包/溯音/幻音实锤）。
      */
     public void resolveMusicUrl(String source, String songmid, String quality,
-                                String name, String singer, String albumName, long intervalSec,
-                                ResolveCallback cb) {
+                                String name, String singer, String albumName, String hash,
+                                long intervalSec, ResolveCallback cb) {
         main.post(() -> {
             LxScriptStore store = LxScriptStore.get(appCtx);
             String active = store.getActive();
@@ -154,6 +154,7 @@ public final class LxScriptRuntime {
                     if (name != null) musicInfo.put("name", name);
                     if (singer != null) musicInfo.put("singer", singer);
                     if (albumName != null) musicInfo.put("albumName", albumName);
+                    if (hash != null && !hash.isEmpty()) musicInfo.put("hash", hash); // 杰翔等 kg 后端优先用 hash 取链
                     musicInfo.put("interval", intervalSec); // 秒（洛雪同口径）
                     info.put("musicInfo", musicInfo);
                     payload.put("info", info);

@@ -4,6 +4,7 @@ import android.content.Context;
 
 import com.jingxin.jingxinmusic.lx.LxBoardSong;
 import com.jingxin.jingxinmusic.lx.LxBoards;
+import com.jingxin.jingxinmusic.lx.LxKgApi;
 import com.jingxin.jingxinmusic.lx.LxKuwoApi;
 import com.jingxin.jingxinmusic.lx.LxScriptStore;
 import com.jingxin.jingxinmusic.lx.LxWyApi;
@@ -181,6 +182,7 @@ public class LxProvider implements CloudProvider {
             it.album = s.album;
             it.coverUrl = s.pic;
             it.duration = s.durationMs;
+            it.lxHash = s.hash;
             out.add(it);
         }
         return out;
@@ -188,7 +190,8 @@ public class LxProvider implements CloudProvider {
 
     private static List<LxBoardSong> fetchSongs(String source, String id) throws Exception {
         if ("wy".equals(source)) return LxWyApi.getBoard(id);
-        return LxKuwoApi.getBoard(id); // 默认酷我；后续 kg/tx/mg 在此分派
+        if ("kg".equals(source)) return LxKgApi.getBoard(id);
+        return LxKuwoApi.getBoard(id); // 默认酷我；后续 tx/mg 在此分派
     }
 
     /** 播放量展示：过万按「x.x万」收边 */

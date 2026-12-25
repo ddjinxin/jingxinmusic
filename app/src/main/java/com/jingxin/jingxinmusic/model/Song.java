@@ -33,6 +33,7 @@ public class Song {
     public String artist;     // 歌手
     public String album;      // 专辑
     public long duration;    // 时长（毫秒）
+    public String lxHash;   // 洛雪酷狗源 hash（脚本后端取链优先用）
     public String filePath;   // 文件路径
     public String contentUri; // MediaStore Content URI（ExoPlayer 用这个播放）
     public String albumArt;   // 专辑封面 URI
@@ -292,6 +293,7 @@ public class Song {
         song.audioUrl = obj.optString("audioUrl", "");
         song.audioUrlExpire = obj.optLong("audioUrlExpire", 0);
         song.coverUrl = obj.optString("coverUrl", "");
+        song.lxHash = obj.optString("lxHash", "");
         // 旧歌单/收藏数据修正：WebDAV/B站/电台歌曲曾被持久化成 SOURCE_LOCAL，
         // 按路径协议还原来源（本地文件路径不会是 http/bili/radio 协议，判定安全）
         if (song.sourceType == SOURCE_LOCAL && song.filePath != null) {
@@ -329,6 +331,7 @@ public class Song {
             obj.put("audioUrl", audioUrl);
             obj.put("audioUrlExpire", audioUrlExpire);
             obj.put("coverUrl", coverUrl);
+            if (lxHash != null) obj.put("lxHash", lxHash);
         } catch (Exception e) {
             Log.e(TAG, "Song toJson 失败: " + e.getMessage());
         }

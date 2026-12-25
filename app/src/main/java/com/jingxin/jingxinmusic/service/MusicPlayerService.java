@@ -1320,7 +1320,7 @@ public class MusicPlayerService extends Service {
         }
         com.jingxin.jingxinmusic.lx.LxScriptRuntime.getInstance(this).resolveMusicUrl(
                 source, songmid, quality,
-                song.title, song.artist, song.album,
+                song.title, song.artist, song.album, song.lxHash,
                 song.duration > 0 ? song.duration / 1000 : 0, // 洛雪口径：秒
                 (url, error) -> {
                     if (url != null) {
