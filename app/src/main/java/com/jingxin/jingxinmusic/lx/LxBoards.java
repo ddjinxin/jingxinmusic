@@ -80,6 +80,18 @@ public final class LxBoards {
         return new Board("kg", bangid, name);
     }
 
+    private static Board tx(String bangid, String name) {
+        return new Board("tx", bangid, name);
+    }
+
+    /** QQ 12 主榜（对齐洛雪 tx boardList 主打；前 5 个日榜，其余周榜） */
+    private static final Board[] TX_BOARDS = {
+        tx("26", "热歌榜"), tx("62", "飙升榜"), tx("27", "新歌榜"),
+        tx("4", "流行指数榜"), tx("60", "抖音热歌榜"), tx("58", "说唱榜"),
+        tx("28", "网络歌曲榜"), tx("3", "欧美榜"), tx("16", "韩国榜"),
+        tx("17", "日本榜"), tx("65", "国风热歌榜"), tx("72", "动漫音乐榜"),
+    };
+
     /** 酷狗 12 主榜（对齐洛雪 kg leaderboard list 的主打顺序） */
     private static final Board[] KG_BOARDS = {
         kg("8888", "TOP500"), kg("23784", "网络榜"), kg("6666", "飙升榜"),
@@ -92,6 +104,7 @@ public final class LxBoards {
         new Platform("kw", "酷我音乐", KW_BOARDS),
         new Platform("wy", "网易云音乐", WY_BOARDS),
         new Platform("kg", "酷狗音乐", KG_BOARDS),
+        new Platform("tx", "QQ音乐", TX_BOARDS),
     };
 
     /** 默认平台（脚本能力缺失时的兜底） */

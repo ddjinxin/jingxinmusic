@@ -106,6 +106,12 @@ public final class LxScriptRuntime {
      * 握手成功后把“可播平台”快照落盘（目录层据此决定露出哪些平台卡，不必等引擎常驻）。
      * 判定：该平台声明了至少一档音质即视为可播（actions 已由沙箱按 musicUrl/lyric/pic 交集过滤）。
      */
+    /** 本次下发解析的 source（下发时设置，回包/失败后清理）；同一首歌多档音质视为一个窗口，
+     *  最后一档结束后按最终结果记账 */
+    private String windowSource;
+    private int windowAttempts;   // 窗口内音质档数（降档会新开 __lxCall）
+    private String windowFirstRk; // 窗口首请求 rk（用于识别新窗口）
+
     private void saveSupportedSources() {
         if (capabilities == null || loadedScriptFile == null) return;
         java.util.List<String> ok = new java.util.ArrayList<>();
@@ -161,12 +167,20 @@ public final class LxScriptRuntime {
                 } catch (Exception ignored) {
                 }
                 Log.d(TAG, "下发解析: " + rk + " " + source + " " + songmid + " " + quality);
+                if (windowSource == null || !windowSource.equals(source) || windowFirstRk == null) {
+                    // 新歌/新平台：开新窗口
+                    windowSource = source;
+                    windowAttempts = 0;
+                    windowFirstRk = rk;
+                }
+                windowAttempts++;
                 callJs("__lxCall", rk, payload.toString());
                 final int gen = engineGen;
                 main.postDelayed(() -> {
                     ResolveCallback c = pendingRequests.remove(rk);
                     if (c != null) {
                         Log.w(TAG, "解析超时: " + rk + " (gen=" + gen + ")");
+                        settleWindow(false);
                         safeDone(c, null, "脚本解析超时（" + quality + "），可尝试更换脚本");
                     }
                 }, REQUEST_TIMEOUT);
@@ -370,16 +384,22 @@ public final class LxScriptRuntime {
                 ResolveCallback cb = pendingRequests.remove(rk);
                 if (cb == null) return; // 已超时清理
                 if (d.optBoolean("status")) {
+                    settleWindow(true);
+                }
+                if (d.optBoolean("status")) {
                     String url = d.optJSONObject("result") != null
                             && d.optJSONObject("result").optJSONObject("data") != null
                             ? d.optJSONObject("result").optJSONObject("data").optString("url", null)
                             : null;
                     if (url == null || url.isEmpty()) {
+                        settleWindow(false);
                         safeDone(cb, null, "脚本未返回有效直链");
                     } else {
+                        settleWindow(true);
                         safeDone(cb, url, null);
                     }
                 } else {
+                    settleWindow(false);
                     safeDone(cb, null, d.optString("errorMessage", "脚本解析失败"));
                 }
                 break;
@@ -493,6 +513,35 @@ public final class LxScriptRuntime {
         }
     }
 
+    /**
+     * 解析结果记账（方案：只看结果不看原因）。
+     * 成功（拿到直链）→ 清零并复活该平台；
+     * 失败（任何原因：域名死/接口下线/上游 5xx/超时/无直链）→ 记一次失败，
+     * 连续满阈值（同一窗口多档音质算一次）后撤卡，24h 过期重探。
+     */
+    private void settleWindow(boolean success) {
+        String src = windowSource;
+        if (src == null) return;
+        if (success) {
+            // 解析成功只终结窗口，不动计数：直链可能仍放不出来（幻音死链实锤），
+            // 播放级成功由 MusicPlayerService 起播时 notePlaybackSuccess 确认
+            windowSource = null;
+            windowFirstRk = null;
+            return;
+        }
+        windowAttempts--;
+        if (windowAttempts <= 0 || rkEqualsLastWindow()) {
+            // 窗口内最后一档也失败了：这首歌整体失败，计一次
+            LxScriptStore.get(appCtx).noteResolveFailure(src);
+            windowSource = null;
+            windowFirstRk = null;
+        }
+    }
+
+    private boolean rkEqualsLastWindow() {
+        return windowFirstRk != null && pendingRequests.isEmpty();
+    }
+
     private void safeDone(ResolveCallback cb, String url, String error) {
         if (cb != null) main.post(() -> cb.onResult(url, error));
     }
@@ -500,6 +549,12 @@ public final class LxScriptRuntime {
     private void failAllPending(String reason) {
         for (ResolveCallback cb : pendingRequests.values()) safeDone(cb, null, reason);
         pendingRequests.clear();
+        if (windowSource != null) {
+            // 脚本自毁/引擎重建：本窗口判定失败（撤卡计数 +1）
+            LxScriptStore.get(appCtx).noteResolveFailure(windowSource);
+            windowSource = null;
+            windowFirstRk = null;
+        }
     }
 
     private void cancelAllHttp() {

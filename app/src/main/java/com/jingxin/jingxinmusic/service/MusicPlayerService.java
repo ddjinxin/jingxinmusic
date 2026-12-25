@@ -349,6 +349,18 @@ public class MusicPlayerService extends Service {
                 updateMediaSessionPlaybackState();
                 if (isPlaying) {
                     startPlaybackStateUpdater();
+                    // 播放级成功：音频真正开始渲染（ExoPlayer 对死链在 prepare 时不报错、
+                    // 数据源 open 才挂，prepare 处的"启动"是假成功，幻音 sayqz 实锤）。
+                    // 只有此刻清零，失败计数才能单调累计到撤卡阈值
+                    Song playing = getCurrentSong();
+                    if (playing != null && playing.sourceType == Song.SOURCE_LX
+                            && playing.filePath != null && playing.filePath.startsWith("lx://")) {
+                        int sp = playing.filePath.indexOf('/', 5);
+                        if (sp > 0) {
+                            com.jingxin.jingxinmusic.lx.LxScriptStore.get(MusicPlayerService.this)
+                                    .notePlaybackSuccess(playing.filePath.substring(5, sp));
+                        }
+                    }
                 } else {
                     stopPlaybackStateUpdater();
                 }
@@ -428,7 +440,7 @@ public class MusicPlayerService extends Service {
                     return;
                 }
                 transientRetryUsed = false;
-                // 洛雪直链被拒/瞬死（410/UnknownHost 等）：脚本二线后端经常吐死链，
+                // 洛雪直链被拒/瞬死（410/UnknownHost/Malformed 等）：脚本二线后端经常吐死链，
                 // 清缓存重解析一次再来，两次都死才走常规失败流程
                 Song curSong0 = getCurrentSong();
                 if (curSong0 != null && curSong0.sourceType == Song.SOURCE_LX
@@ -440,10 +452,24 @@ public class MusicPlayerService extends Service {
                     if (sp > 0) {
                         com.jingxin.jingxinmusic.lx.LxUrlCache.removeFor(
                                 ref.substring(5, sp), ref.substring(sp + 1));
+                        // 脚本给出直链但播放器放不了（幻音 sayqz 类秒回死链形态）：
+                        // 解析层会记"成功"，这里按"最终失败"补记，撤卡计数不被假成功清零
+                        com.jingxin.jingxinmusic.lx.LxScriptStore.get(MusicPlayerService.this)
+                                .noteResolveFailure(ref.substring(5, sp));
                     }
                     Log.w(TAG, "洛雪直链失效，重解析: " + curSong0.title);
                     playLxSong(curSong0, currentIndex);
                     return;
+                }
+                // 重解析后仍失败（lxRelinkPath 已是当前歌）：同样补记，本歌窗口终结
+                if (curSong0 != null && curSong0.sourceType == Song.SOURCE_LX
+                        && curSong0.filePath != null && curSong0.filePath.equals(lxRelinkPath)) {
+                    String ref = curSong0.filePath;
+                    int sp2 = ref.indexOf('/', 5);
+                    if (sp2 > 0) {
+                        com.jingxin.jingxinmusic.lx.LxScriptStore.get(MusicPlayerService.this)
+                                .noteResolveFailure(ref.substring(5, sp2));
+                    }
                 }
                 lxRelinkPath = null;
                 // ExoPlayer 播放失败：尝试用 MediaPlayer 兜底（可能是 ALAC 等不支持的格式）
@@ -871,6 +897,10 @@ public class MusicPlayerService extends Service {
     // 标记当前DataSource是否带WebDAV认证
 
     private void playSong(Song song, int position) {
+
+        // 换歌：重置洛雪重解析标记（新歌允许一次直链失效重解析；
+        // 不在 prepare 时重置——死链在数据源 open 才挂，提前重置会引发同歌循环重解析）
+        lxRelinkPath = null;
         if (song == null || song.filePath == null) {
             Log.e(TAG, "歌曲信息无效");
             return;
@@ -1177,7 +1207,9 @@ public class MusicPlayerService extends Service {
         // 播放成功，重置连续错误计数和瞬态重试标记
             consecutiveErrors = 0;
             transientRetryUsed = false;
-            lxRelinkPath = null; // 换歌/成功起播重置洛雪重解析标记
+            // 注意：lxRelinkPath 不在此重置！ExoPlayer prepare 不等于出声（死链在数据源
+            // open 才挂），提前重置会让"同首歌二次失败"被误判为新歌 → 重复重解析死循环，
+            // 且第二分支的补记永不成立（幻音实测 cnt 卡在 2）。改由换歌(1180)时重置
             fallbackInplayRetryUsed = false;
 
         logPlayHistory(song);
@@ -1440,7 +1472,6 @@ public class MusicPlayerService extends Service {
             consecutiveErrors = 0;
             transientRetryUsed = false;
             fallbackInplayRetryUsed = false;
-
             logPlayHistory(song);
             updateNotification();
             sendSongChangedBroadcast(song, position);
@@ -1552,7 +1583,6 @@ public class MusicPlayerService extends Service {
             consecutiveErrors = 0;
             transientRetryUsed = false;
             fallbackInplayRetryUsed = false;
-
             logPlayHistory(song);
             updateNotification();
 
@@ -2579,7 +2609,6 @@ public class MusicPlayerService extends Service {
             consecutiveErrors = 0;
             transientRetryUsed = false;
             fallbackInplayRetryUsed = false;
-
             logPlayHistory(song);
 
             // 同步播放状态到UI（fallback模式下没有ExoPlayer回调，需手动发送）

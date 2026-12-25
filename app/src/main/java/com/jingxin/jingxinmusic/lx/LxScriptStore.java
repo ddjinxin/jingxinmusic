@@ -10,6 +10,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.zip.GZIPInputStream;
 
 /**
@@ -23,6 +24,7 @@ public final class LxScriptStore {
     private static final String KEY_QUALITY = "quality_pref"; // "320k"（默认，失败降128k）/ "128k"
     private static final String KEY_MIGRATED = "migrated_builtin";
     private static final String KEY_SOURCES = "script_sources"; // "脚本文件|kw,wy" 握手能力快照
+    private static final String KEY_DEAD = "script_dead_sources"; // "脚本文件|kw,tx|ts" 脚本后端域名失效快照（含写入时间戳）
     private static final long MAX_SCRIPT_BYTES = 5 * 1024 * 1024;
 
     /** 脚本元信息（解析头部注释声明，不执行脚本） */
@@ -120,7 +122,17 @@ public final class LxScriptStore {
     }
 
     public void setActive(String fileName) {
-        prefs().edit().putString(KEY_ACTIVE, fileName).apply();
+        // 切脚本：旧脚本的失效快照与失败计数一并清空（新脚本后端不同，旧判定无意义）
+        prefs().edit()
+                .putString(KEY_ACTIVE, fileName)
+                .remove(KEY_DEAD)
+                .remove(KEY_DEAD + "_ts")
+                .apply();
+        for (String k : prefs().getAll().keySet()) {
+            if (k.startsWith(KEY_DEAD + "_cnt_")) {
+                prefs().edit().remove(k).apply();
+            }
+        }
     }
 
     public ScriptInfo activeInfo() {
@@ -180,6 +192,100 @@ public final class LxScriptStore {
         if (active == null || v == null) return out;
         int bar = v.indexOf('|');
         if (bar < 0 || !v.substring(0, bar).equals(active)) return out;
+        for (String s : v.substring(bar + 1).split(",")) {
+            if (!s.isEmpty()) out.add(s);
+        }
+        return out;
+    }
+
+    // ===== 平台健康度（后端域名是否还活着）=====
+
+    /** 连续整曲失败达到该值才撤卡：一窗多档音质算一次，兼顾不误杀偶发抖动 */
+    public static final int DEAD_THRESHOLD = 3;
+
+    /**
+     * 记一次某平台“整曲解析失败”（任意原因：域名死/接口下线/上游 5xx/超时/无直链）。
+     * 达阈值后写入失效快照（24h 有效），目录层据此撤卡。
+     */
+    public void noteResolveFailure(String source) {
+        String active = getActive();
+        if (active == null || source == null || source.isEmpty()) return;
+        int n = prefs().getInt(KEY_DEAD + "_cnt_" + source, 0) + 1;
+        if (n >= DEAD_THRESHOLD) {
+            Set<String> dead = getDeadSourcesRaw();
+            dead.add(source); // Set 自动去重
+            prefs().edit()
+                    .putString(KEY_DEAD, active + "|" + joinDead(dead))
+                    .putInt(KEY_DEAD + "_ts", (int) (System.currentTimeMillis() / 1000))
+                    .remove(KEY_DEAD + "_cnt_" + source)
+                    .apply();
+        } else {
+            prefs().edit().putInt(KEY_DEAD + "_cnt_" + source, n).apply();
+        }
+    }
+
+    /**
+     * 某平台取得“播放级成功”（直链真正能放，由播放器起播确认）：
+     * 清零失败计数并从失效快照移除（后端可能恢复）。
+     * 注意普通的解析成功不算——脚本可能秒回死链（幻音实锤），只有出声才作数，
+     * 否则补记的失败会被下一首的假成功清零，计数永远到不了阈值。
+     */
+    /** 播放级成功：真正出了声，清零并复活该平台（由播放器起播确认调用） */
+    public void notePlaybackSuccess(String source) {
+        noteSuccess(source);
+    }
+
+    public void noteSuccess(String source) {
+        prefs().edit().remove(KEY_DEAD + "_cnt_" + source).apply();
+        Set<String> dead = getDeadSourcesRaw();
+        if (dead.remove(source)) {
+            String active = getActive();
+            if (active != null && !dead.isEmpty()) {
+                prefs().edit().putString(KEY_DEAD, active + "|" + joinDead(dead)).apply();
+            } else {
+                prefs().edit().remove(KEY_DEAD).apply();
+            }
+        }
+    }
+
+    /** 失效域名快照原始读取（未校验归属与时效） */
+    private Set<String> getDeadSourcesRaw() {
+        Set<String> out = new java.util.LinkedHashSet<>();
+        String v = prefs().getString(KEY_DEAD, null);
+        if (v == null) return out;
+        int bar = v.indexOf('|');
+        if (bar < 0) return out;
+        for (String s : v.substring(bar + 1).split(",")) {
+            if (!s.isEmpty()) out.add(s);
+        }
+        return out;
+    }
+
+    private static String joinDead(Set<String> set) {
+        StringBuilder sb = new StringBuilder();
+        for (String s : set) {
+            if (sb.length() > 0) sb.append(',');
+            sb.append(s);
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 已判定“脚本后端域名失效”的平台（当前脚本 + 快照 24h 内有效）。
+     * 目录层将不显示这些平台的卡。
+     */
+    public java.util.Set<String> deadSources() {
+        Set<String> out = new java.util.LinkedHashSet<>();
+        String active = getActive();
+        if (active == null) return out;
+        String v = prefs().getString(KEY_DEAD, null);
+        if (v == null) return out;
+        int bar = v.indexOf('|');
+        if (bar < 0 || !v.substring(0, bar).equals(active)) return out;
+        int ts = prefs().getInt(KEY_DEAD + "_ts", 0);
+        if (ts > 0 && System.currentTimeMillis() / 1000 - ts > 24 * 3600) {
+            return out; // 快照过期：域名可能复活，重新探测
+        }
         for (String s : v.substring(bar + 1).split(",")) {
             if (!s.isEmpty()) out.add(s);
         }

@@ -7,6 +7,7 @@ import com.jingxin.jingxinmusic.lx.LxBoards;
 import com.jingxin.jingxinmusic.lx.LxKgApi;
 import com.jingxin.jingxinmusic.lx.LxKuwoApi;
 import com.jingxin.jingxinmusic.lx.LxScriptStore;
+import com.jingxin.jingxinmusic.lx.LxTxApi;
 import com.jingxin.jingxinmusic.lx.LxWyApi;
 import com.jingxin.jingxinmusic.model.NetSource;
 
@@ -73,12 +74,16 @@ public class LxProvider implements CloudProvider {
         throw new IOException("未知的洛雪目录");
     }
 
-    /** 根：平台目录。当前脚本握手声明支持的平台才露出；尚无快照（未握手过）时全露出 */
+    /** 根：平台目录。当前脚本握手声明支持的平台才露出；尚无快照（未握手过）时全露出。
+     *  已判定后端域名失效的平台（连续全 DNS 失败 3 次的）不显示，避免用户点进去必然失败 */
     private List<CloudItem> listPlatforms() {
-        Set<String> supported = LxScriptStore.get(ctx).supportedSources();
+        LxScriptStore store = LxScriptStore.get(ctx);
+        Set<String> supported = store.supportedSources();
+        Set<String> dead = store.deadSources();
         List<CloudItem> out = new ArrayList<>(LxBoards.PLATFORMS.length);
         for (LxBoards.Platform p : LxBoards.PLATFORMS) {
             if (!supported.isEmpty() && !supported.contains(p.source)) continue;
+            if (dead.contains(p.source)) continue; // 脚本后端域名已死：撤卡
             out.add(new CloudItem(p.name, p.source, PLATFORM_PREFIX + p.source,
                     true, 0, 0, null));
         }
@@ -191,6 +196,7 @@ public class LxProvider implements CloudProvider {
     private static List<LxBoardSong> fetchSongs(String source, String id) throws Exception {
         if ("wy".equals(source)) return LxWyApi.getBoard(id);
         if ("kg".equals(source)) return LxKgApi.getBoard(id);
+        if ("tx".equals(source)) return LxTxApi.getBoard(id);
         return LxKuwoApi.getBoard(id); // 默认酷我；后续 tx/mg 在此分派
     }
 
