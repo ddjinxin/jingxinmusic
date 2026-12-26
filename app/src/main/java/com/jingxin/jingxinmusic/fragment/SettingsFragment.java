@@ -1481,15 +1481,20 @@ public class SettingsFragment extends BaseFloatFragment {
                 this::bindLyricSizeRow);
     }
 
+    /** 行刷新回调：写库后按（横/竖屏）重绑该行（替代 java.util.function.BiConsumer，免 coreLibraryDesugaring） */
+    private interface ScaleRebinder {
+        void rebind(SharedPreferences prefs, boolean landscape);
+    }
+
     /** 通用档位步进：按 key 写库后回调刷新行（歌词/歌名共用） */
     private void stepScaleRow(SharedPreferences prefs, boolean landscape, int delta,
                               String keyLand, String keyPortrait,
-                              java.util.function.BiConsumer<SharedPreferences, Boolean> rebind) {
+                              ScaleRebinder rebind) {
         String key = landscape ? keyLand : keyPortrait;
         int cur = prefs.getInt(key, 0);
         int next = Math.max(-LYRIC_SIZE_LIMIT, Math.min(LYRIC_SIZE_LIMIT, cur + delta));
         if (next != cur) prefs.edit().putInt(key, next).apply();
-        rebind.accept(prefs, landscape);
+        rebind.rebind(prefs, landscape);
     }
 
     /** 刷新歌词一行：数值文案 + 两端按钮置灰（到界不可再进退） */
