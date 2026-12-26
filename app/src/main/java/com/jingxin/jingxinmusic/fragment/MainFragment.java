@@ -1203,6 +1203,15 @@ public class MainFragment extends BaseFloatFragment {
             showNetSourceList();
             return;
         }
+        if (CloudProviders.of(requireContext(), activeNetSource) == null) {
+            // 未知类型源残留（其他分支版本写入的 lx 等，本版无对应 Provider）：
+            // 掉空不渲染会卡死空白页，这里回根层源列表即可正常浏览其余网盘
+            activeNetSource = null;
+            cloudCurrentUrl = null;
+            cloudNavStack.clear();
+            showNetSourceList();
+            return;
+        }
 
         if (activeNetSource.isAliyun()) {
             // 会话失效不强制跳登录页（回 onResume 会循环绑架）：退回源列表
