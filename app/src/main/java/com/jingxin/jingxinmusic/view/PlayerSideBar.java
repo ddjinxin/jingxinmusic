@@ -13,6 +13,7 @@ import android.os.Looper;
 import android.util.AttributeSet;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -181,12 +182,47 @@ public class PlayerSideBar extends LinearLayout {
         });
         btnOutfit().setOnClickListener(v -> { if (listener != null && !radioMode) listener.onOutfit(); });
 
+        // 微标签与格内空白同键：热区从「图标框」扩到「图标 + 标签 + 格内间隙」
+        for (Cell c : cells()) wireCellTouch(c);
+
         applyPanelBackground();
         applyPressFeedback();
     }
 
     private ImageView[] buttons() {
         return new ImageView[]{btnBack(), btnEffect(), btnLyricFx(), btnSearch(), btnSpectrum(), btnOutfit()};
+    }
+
+    private Cell[] cells() {
+        return new Cell[]{cBack, cEffect, cLyricFx, cSearch, cSpectrum, cOutfit};
+    }
+
+    /**
+     * 单元格热区：标签与格内空白一律转发到对应图标（点击/长按同键，动作仍由图标既有回调决定），
+     * 并在按下时同步点亮图标的 LED 按压环，使整格视觉反馈一致。
+     */
+    private void wireCellTouch(final Cell c) {
+        OnClickListener forward = v -> c.icon.performClick();
+        OnLongClickListener forwardLong = v -> c.icon.performLongClick();
+        OnTouchListener pressSync = (v, e) -> {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    c.icon.setPressed(true);
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    c.icon.setPressed(false);
+                    break;
+                default:
+                    break;
+            }
+            return false;
+        };
+        for (View v : new View[]{c, c.label}) {
+            v.setOnClickListener(forward);
+            v.setOnLongClickListener(forwardLong);
+            v.setOnTouchListener(pressSync);
+        }
     }
 
     public void setListener(Listener l) { this.listener = l; }
