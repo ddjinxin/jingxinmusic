@@ -22,6 +22,8 @@ import com.jingxin.jingxinmusic.HostActivity;
 import com.jingxin.jingxinmusic.R;
 import com.jingxin.jingxinmusic.lx.LxScriptRuntime;
 import com.jingxin.jingxinmusic.lx.LxScriptStore;
+import com.jingxin.jingxinmusic.model.NetSource;
+import com.jingxin.jingxinmusic.util.NetSourceStore;
 import com.jingxin.jingxinmusic.util.ThemeColors;
 
 import java.util.List;
@@ -129,6 +131,7 @@ public class LxSourceFragment extends BaseFloatFragment {
                     // 同名脚本再导入时 runtime 只比文件名会继续跑旧内容，必须强制作废旧引擎
                     LxScriptRuntime.getInstance(appCtx).reset();
                     Toast.makeText(appCtx, "脚本已导入并启用", Toast.LENGTH_SHORT).show();
+                    enterLxCatalog();
                 } else {
                     Toast.makeText(appCtx, err, Toast.LENGTH_LONG).show();
                 }
@@ -222,8 +225,41 @@ public class LxSourceFragment extends BaseFloatFragment {
             LxScriptRuntime.getInstance(requireContext()).reset();
             Toast.makeText(requireContext(), "已切换脚本：" + s.name, Toast.LENGTH_SHORT).show();
             rebuildList();
+            enterLxCatalog();
         });
         return row;
+    }
+
+    /** 导入/切换脚本成功后直接回洛雪目录根（平台 → 榜单），不停留在音源设置页 */
+    private void enterLxCatalog() {
+        if (!(getActivity() instanceof HostActivity)) return;
+        HostActivity host = (HostActivity) getActivity();
+        NetSourceStore store = NetSourceStore.getInstance(requireContext());
+        store.ensureLxSource();
+        NetSource lx = store.findByType(NetSource.TYPE_LX);
+        if (lx == null) return;
+        store.setActiveId(lx.id);
+        // 清洛雪导航持久化：确保落在目录根，而非上次停留的平台/榜单
+        try {
+            requireContext().getSharedPreferences("webdav_nav_" + lx.id, android.content.Context.MODE_PRIVATE)
+                    .edit().clear().apply();
+        } catch (Exception ignored) {
+        }
+        host.pendingTab = 1;
+        host.pendingLxRoot = true;
+        // 悬浮态 Activity 已 onStop，popBackStack 会抛异常：照 HostActivity.onBackPressed 重建 MainFragment
+        boolean resumed = host.getLifecycle().getCurrentState()
+                == androidx.lifecycle.Lifecycle.State.RESUMED;
+        if (com.jingxin.jingxinmusic.floatwindow.LecoFloatManager.getInstance().isFloating() || !resumed) {
+            MainFragment mf = new MainFragment();
+            mf.setAutoResumed(true);
+            host.getSupportFragmentManager().beginTransaction()
+                    .replace(R.id.fragment_container, mf)
+                    .commitAllowingStateLoss();
+        } else {
+            host.getSupportFragmentManager().popBackStack(null,
+                    androidx.fragment.app.FragmentManager.POP_BACK_STACK_INCLUSIVE);
+        }
     }
 
     private void confirmDelete(final LxScriptStore.ScriptInfo s) {

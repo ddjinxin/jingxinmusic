@@ -31,11 +31,27 @@ public class NetSourceStore {
     private NetSourceStore(Context context) {
         prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         migrateIfNeeded(context.getApplicationContext());
+        renameLxIfNeeded();
     }
 
     public static synchronized NetSourceStore getInstance(Context context) {
         if (instance == null) instance = new NetSourceStore(context);
         return instance;
+    }
+
+    /** 旧版本洛雪源显示名「洛雪音源」→「网友插件」：进程内一次性迁移，源卡/路径栏全路径生效 */
+    private void renameLxIfNeeded() {
+        try {
+            for (NetSource s : list()) {
+                if (s.isLx() && !"网友插件".equals(s.name)) {
+                    s.name = "网友插件";
+                    upsert(s);
+                    return;
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "洛雪源改名迁移失败: " + e.getMessage());
+        }
     }
 
     // ===== 源列表 CRUD =====
@@ -163,14 +179,14 @@ public class NetSourceStore {
         delete("baidu");
     }
 
-    /** 确保存在洛雪源（净源管理页入口；脚本本体存 lx/ 独立存储，幂等） */
+    /** 确保存在洛雪源（净源管理页入口；脚本本体存 lx/ 独立存储，幂等；显示名迁移见 renameLxIfNeeded） */
     public void ensureLxSource() {
         for (NetSource s : list()) {
             if (s.isLx()) return;
         }
         NetSource s = new NetSource();
         s.id = "lx";
-        s.name = "洛雪音源";
+        s.name = "网友插件";
         s.type = NetSource.TYPE_LX;
         s.enabled = true;
         upsert(s);

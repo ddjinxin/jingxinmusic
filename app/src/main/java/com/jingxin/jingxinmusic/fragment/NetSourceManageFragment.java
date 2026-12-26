@@ -97,7 +97,7 @@ public class NetSourceManageFragment extends BaseFloatFragment {
                     }
             };
             String[] labels = {"WebDAV · 群晖/坚果云/AList", "天翼云盘 · 扫码登录",
-                    "阿里云盘 · 扫码登录", "百度网盘 · 扫码登录", "洛雪音源 · 脚本插件 + 酷我榜单"};
+                    "阿里云盘 · 扫码登录", "百度网盘 · 扫码登录", "网友插件 · 脚本插件 + 酷我榜单"};
             for (int i = 0; i < labels.length; i++) {
                 final int idx = i;
                 list.addView(com.jingxin.jingxinmusic.ui.PlaylistPopupUI.item(ctx, labels[i], sf, night,

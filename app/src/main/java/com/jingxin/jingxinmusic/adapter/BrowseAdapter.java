@@ -246,8 +246,8 @@ public class BrowseAdapter extends RecyclerView.Adapter<BrowseAdapter.ViewHolder
             Bitmap folderCached = folderKey != null ? folderCoverCache.get(folderKey) : null;
             if (folderCached != null) {
                 holder.ivFolderCover.setCoverBitmap(folderCached);
-            } else if (CloudRefs.isCloudRef(item.url)) {
-                // 云盘目录卡：串行队列 + 在途去重（并发穿透会打爆云盘连接线程）
+            } else if (CloudRefs.isCloudRef(item.url) || item.source == Song.SOURCE_LX) {
+                // 云盘/洛雪目录卡：串行队列 + 在途去重（并发穿透会打爆接口与连接线程）
                 final String c189Key = item.url;
                 if (cloudCoverInFlight.add(c189Key)) {
                     final int pos = position;
@@ -821,6 +821,8 @@ public class BrowseAdapter extends RecyclerView.Adapter<BrowseAdapter.ViewHolder
             result = findCloudCover(dirItem);
         } else if (dirItem.source == Song.SOURCE_WEBDAV) {
             result = findWebDavCover(dirItem);
+        } else if (dirItem.source == Song.SOURCE_LX) {
+            result = findLxCover(dirItem);
         } else if (dirItem.source == Song.SOURCE_BILI) {
             result = findBiliCover(dirItem);
         } else if (dirItem.source == Song.SOURCE_RADIO) {
@@ -834,6 +836,17 @@ public class BrowseAdapter extends RecyclerView.Adapter<BrowseAdapter.ViewHolder
             result = scanDirectoryForCover(new File(dirPath));
         }
         return BitmapUtil.scaleToMaxSize(result, 300);
+    }
+
+    /** 洛雪目录封面：与本地目录同规则——穿透到最底层第一首歌，取它的封面（平台→榜单/歌单→首曲） */
+    private Bitmap findLxCover(BrowseItem dirItem) {
+        try {
+            String coverUrl = com.jingxin.jingxinmusic.cloud.LxProvider.firstSongCoverUrl(dirItem.url);
+            if (coverUrl == null || coverUrl.isEmpty()) return null;
+            return com.jingxin.jingxinmusic.util.HttpUtil.getBitmap(coverUrl);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /** B站目录封面：多P视频取首分P封面；收藏夹目录（第一级）从下面第一个视频继承 */

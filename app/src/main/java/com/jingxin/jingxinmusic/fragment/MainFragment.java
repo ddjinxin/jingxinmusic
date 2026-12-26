@@ -54,6 +54,7 @@ import com.jingxin.jingxinmusic.cloud.CloudProviders;
 import com.jingxin.jingxinmusic.cloud.CloudRefs;
 import com.jingxin.jingxinmusic.cloud.LxProvider;
 import com.jingxin.jingxinmusic.lx.LxBoards;
+import com.jingxin.jingxinmusic.lx.LxScriptStore;
 import com.jingxin.jingxinmusic.model.BrowseItem;
 import com.jingxin.jingxinmusic.model.Song;
 import com.jingxin.jingxinmusic.service.MusicPlayerService;
@@ -833,7 +834,12 @@ public class MainFragment extends BaseFloatFragment {
         // 处理来自 HostActivity 的新 tab 请求
         if (getActivity() instanceof HostActivity) {
             HostActivity host = (HostActivity) getActivity();
-            if (host.pendingTab >= 0) {
+            if (host.pendingLxRoot) {
+                // 音源页导入/切换洛雪脚本后回目录：强制切云盘 tab 并落在洛雪根（平台 → 榜单）
+                host.pendingLxRoot = false;
+                host.pendingTab = -1;
+                enterLxRoot();
+            } else if (host.pendingTab >= 0) {
                 switchTab(host.pendingTab);
                 host.pendingTab = -1;
             }
@@ -1336,7 +1342,7 @@ public class MainFragment extends BaseFloatFragment {
         android.widget.LinearLayout list = new android.widget.LinearLayout(ctx);
         list.setOrientation(android.widget.LinearLayout.VERTICAL);
         String[] labels = {"WebDAV · 群晖/坚果云/AList", "天翼云盘 · 扫码登录",
-                "阿里云盘 · 扫码登录", "百度网盘 · 扫码登录", "洛雪音源 · 脚本插件 + 多平台榜单"};
+                "阿里云盘 · 扫码登录", "百度网盘 · 扫码登录", "网友插件 · 脚本插件 + 多平台榜单"};
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             list.addView(com.jingxin.jingxinmusic.ui.PlaylistPopupUI.item(ctx, labels[i], sf, night,
@@ -1403,6 +1409,19 @@ public class MainFragment extends BaseFloatFragment {
         loadWebDavItems();
     }
 
+    /** 强制回到洛雪源目录根（平台 → 榜单）：音源页导入/切换脚本后被 HostActivity.pendingLxRoot 唤起 */
+    private void enterLxRoot() {
+        NetSourceStore store = NetSourceStore.getInstance(requireContext());
+        store.ensureLxSource();
+        NetSource lx = store.findByType(NetSource.TYPE_LX);
+        if (lx == null) return;
+        cloudNavStack.clear();
+        cloudCurrentUrl = null;
+        activeNetSource = lx;
+        store.setActiveId(lx.id);
+        switchTab(1);
+    }
+
     private void navigateCloudTo(String url) {
         if (url != null && cloudCurrentUrl != null && !url.equals(cloudCurrentUrl)) {
             cloudNavStack.push(cloudCurrentUrl);
@@ -1429,9 +1448,11 @@ public class MainFragment extends BaseFloatFragment {
             String pending = buildCloudPathLabel(url);
             if (pending != null) tvBrowsePath.setText(pending);
         }
-        // 洛雪：根=「/ 洛雪音源」，平台=「/ 洛雪音源 / 网易云音乐」，榜单再加一级
+        // 洛雪：根=「/ 网友插件 / 插件名」，平台再加一级，榜单/歌单再加一级；插件名随当前启用脚本
         if (isLx) {
-            String label = "/ " + (activeNetSource != null ? activeNetSource.name : "洛雪音源");
+            String label = "/ " + (activeNetSource != null ? activeNetSource.name : "网友插件");
+            LxScriptStore.ScriptInfo lxActive = LxScriptStore.get(requireContext()).activeInfo();
+            if (lxActive != null) label += " / " + lxActive.name;
             if (url != null && url.startsWith(LxProvider.PLATFORM_PREFIX)) {
                 label += " / " + LxBoards.platformName(url.substring(LxProvider.PLATFORM_PREFIX.length()));
             } else if (url != null && url.startsWith(LxProvider.REC_PREFIX)) {

@@ -27,6 +27,9 @@ public class HostActivity extends BaseFloatActivity {
     /** 子 Fragment 设置后，MainFragment.onResume 会读取并切换 tab，然后清回 -1 */
     public int pendingTab = -1;
 
+    /** 置 true 后 MainFragment.onResume 强制切到云盘 tab 并落在洛雪源目录根（导入/切换脚本后回目录） */
+    public boolean pendingLxRoot = false;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
