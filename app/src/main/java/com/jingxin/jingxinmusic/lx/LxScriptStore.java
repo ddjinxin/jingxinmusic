@@ -26,9 +26,15 @@ public final class LxScriptStore {
     private static final String KEY_SOURCES = "script_sources"; // "脚本文件|kw,wy" 握手能力快照
     private static final String KEY_DEAD = "script_dead_sources"; // "脚本文件|kw,tx|ts" 脚本后端域名失效快照（含写入时间戳）
     private static final long MAX_SCRIPT_BYTES = 5 * 1024 * 1024;
-    /** 脚本协议特征（原来只查含 "lx"，任意 JS 都能入库） */
+    /**
+     * 脚本协议特征（原来只查含 "lx"，任意 JS 都能入库）。
+     * 两条等价出现方式之一即认：显式 lx.on(/lx.send(，或解构导入 globalThis.lx（杰翔 2.4.x 写法，无 lx.on 字样）。
+     */
     private static final java.util.regex.Pattern LOOKS_LX =
-            java.util.regex.Pattern.compile("lx\\s*\\.\\s*(on|send)\\s*\\(");
+            java.util.regex.Pattern.compile(
+                    "lx\\s*\\.\\s*(on|send)\\s*\\("     // 显式调用
+                            + "|globalThis\\s*\\.\\s*lx" // 解构导入：const {...} = globalThis.lx
+            );
 
     /** 列表元信息缓存：key=文件名；脚本大库时避免每次刷新都整份解压（mtime+size 变了才重读） */
     private static final java.util.Map<String, Meta> META = new java.util.HashMap<>();
