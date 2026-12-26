@@ -61,7 +61,10 @@ public class LxProvider implements CloudProvider {
 
     @Override
     public boolean isUnderRoot(String ref) {
-        return ref != null && ref.startsWith("lx://");
+        // 只认根与目录前缀：歌曲引用 lx://{source}/{songmid} 不是目录，否则会被当目录去 listDir
+        return ref != null && (ROOT.equals(ref) || ref.startsWith(PLATFORM_PREFIX)
+                || ref.startsWith(REC_PREFIX) || ref.startsWith(PLAYLIST_PREFIX)
+                || ref.startsWith(BOARD_PREFIX));
     }
 
     @Override
@@ -89,6 +92,7 @@ public class LxProvider implements CloudProvider {
         }
         // 脚本仅支持未列入清单的平台（极少见）：兜底露出酷我，避免根目录空白
         if (out.isEmpty()) {
+            android.util.Log.w("LxProvider", "当前脚本无可用平台（全部未声明或已撤卡），兜底显示酷我");
             LxBoards.Platform kw = LxBoards.platformOf(LxBoards.DEFAULT_SOURCE);
             out.add(new CloudItem(kw.name, kw.source, PLATFORM_PREFIX + kw.source,
                     true, 0, 0, null));
@@ -131,7 +135,9 @@ public class LxProvider implements CloudProvider {
         }
         List<CloudItem> out = new ArrayList<>(list.size());
         for (LxWyApi.Playlist pl : list) {
-            playlistNames.put(source + "|" + pl.id, pl.name);
+            synchronized (playlistNames) {
+                playlistNames.put(source + "|" + pl.id, pl.name);
+            }
             String label = pl.playCount > 0 ? pl.name + "（" + playCount(pl.playCount) + "）" : pl.name;
             out.add(new CloudItem(label, pl.id, PLAYLIST_PREFIX + source + "/" + pl.id,
                     true, 0, 0, null));

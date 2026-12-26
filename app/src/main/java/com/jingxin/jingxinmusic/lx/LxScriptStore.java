@@ -26,6 +26,18 @@ public final class LxScriptStore {
     private static final String KEY_SOURCES = "script_sources"; // "脚本文件|kw,wy" 握手能力快照
     private static final String KEY_DEAD = "script_dead_sources"; // "脚本文件|kw,tx|ts" 脚本后端域名失效快照（含写入时间戳）
     private static final long MAX_SCRIPT_BYTES = 5 * 1024 * 1024;
+    /** 脚本协议特征（原来只查含 "lx"，任意 JS 都能入库） */
+    private static final java.util.regex.Pattern LOOKS_LX =
+            java.util.regex.Pattern.compile("lx\\s*\\.\\s*(on|send)\\s*\\(");
+
+    /** 列表元信息缓存：key=文件名；脚本大库时避免每次刷新都整份解压（mtime+size 变了才重读） */
+    private static final java.util.Map<String, Meta> META = new java.util.HashMap<>();
+
+    private static final class Meta {
+        long mtime;
+        long size;
+        ScriptInfo info;
+    }
 
     /** 脚本元信息（解析头部注释声明，不执行脚本） */
     public static final class ScriptInfo {
@@ -89,11 +101,12 @@ public final class LxScriptStore {
     /** 校验并保存脚本；返回错误信息，null=成功 */
     public String save(String fileName, String content) {
         if (content == null || content.trim().isEmpty()) return "脚本内容为空";
-        if (content.length() > MAX_SCRIPT_BYTES) return "脚本过大（上限 5MB）";
+        // 按字节算（原用字符数，中文/Base64 会低估，跟 saveFromStream 口径不一致）
+        if (content.getBytes(StandardCharsets.UTF_8).length > MAX_SCRIPT_BYTES) return "脚本过大（上限 5MB）";
         String decoded = decodeScript(content);
         if (decoded == null) return "脚本格式无法识别（需为明文 JS 或 gz_+Base64）";
         // 基本协议特征校验（不能执行的留给握手超时去拦）
-        if (!decoded.contains("lx")) return "不是洛雪音源脚本（缺少 lx 协议调用）";
+        if (!LOOKS_LX.matcher(decoded).find()) return "不是洛雪音源脚本（缺少 lx.on/lx.send 协议调用）";
         String safe = fileName == null || fileName.trim().isEmpty()
                 ? "script_" + System.currentTimeMillis() + ".js" : sanitize(fileName);
         if (!safe.endsWith(".js")) safe += ".js";
@@ -112,6 +125,9 @@ public final class LxScriptStore {
         File f = new File(dir(), fileName);
         //noinspection ResultOfMethodCallIgnored
         f.delete();
+        synchronized (META) {
+            META.remove(fileName);
+        }
         if (fileName.equals(getActive())) prefs().edit().remove(KEY_ACTIVE).apply();
     }
 
@@ -123,16 +139,14 @@ public final class LxScriptStore {
 
     public void setActive(String fileName) {
         // 切脚本：旧脚本的失效快照与失败计数一并清空（新脚本后端不同，旧判定无意义）
-        prefs().edit()
+        SharedPreferences.Editor ed = prefs().edit()
                 .putString(KEY_ACTIVE, fileName)
                 .remove(KEY_DEAD)
-                .remove(KEY_DEAD + "_ts")
-                .apply();
+                .remove(KEY_DEAD + "_ts");
         for (String k : prefs().getAll().keySet()) {
-            if (k.startsWith(KEY_DEAD + "_cnt_")) {
-                prefs().edit().remove(k).apply();
-            }
+            if (k.startsWith(KEY_DEAD + "_cnt_")) ed.remove(k);
         }
+        ed.apply();
     }
 
     public ScriptInfo activeInfo() {
@@ -297,11 +311,18 @@ public final class LxScriptStore {
     }
 
     private ScriptInfo parseInfo(File f) {
+        String name = f.getName();
+        long mtime = f.lastModified();
+        long size = f.length();
+        synchronized (META) {
+            Meta m = META.get(name);
+            if (m != null && m.mtime == mtime && m.size == size && m.info != null) return m.info;
+        }
         String content = readContent(f);
         if (content == null) return null;
         ScriptInfo info = new ScriptInfo();
         info.file = f;
-        info.fileName = f.getName();
+        info.fileName = name;
         // 头部注释声明（对齐洛雪协议：@name/@version/@author/@description）
         int headEnd = content.indexOf("*/");
         String head = headEnd > 0 ? content.substring(0, headEnd) : content.substring(0, Math.min(content.length(), 2000));
@@ -309,6 +330,13 @@ public final class LxScriptStore {
         info.version = tag(head, "version", "");
         info.author = tag(head, "author", "");
         info.description = tag(head, "description", "");
+        synchronized (META) {
+            Meta m = new Meta();
+            m.mtime = mtime;
+            m.size = size;
+            m.info = info;
+            META.put(name, m);
+        }
         return info;
     }
 

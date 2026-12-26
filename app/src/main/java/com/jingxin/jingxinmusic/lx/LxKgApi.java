@@ -85,6 +85,7 @@ public final class LxKgApi {
                 }
                 String hash = it.optString("hash", "");
                 if (hash == null || hash.isEmpty()) hash = it.optString("320hash", "");
+                if (artist.isEmpty()) artist = it.optString("singer_name", ""); // 部分榜单条目无 authors
                 LxBoardSong song = new LxBoardSong("kg", mid, it.optString("songname", ""), artist,
                         album, pic, it.optLong("duration", 0) * 1000L);
                 song.hash = hash;

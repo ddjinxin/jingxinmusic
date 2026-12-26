@@ -67,8 +67,14 @@ public final class LxTxApi {
     }
 
     private static List<LxBoardSong> fetch(String topid, String period) throws Exception {
+        long tid;
+        try {
+            tid = Long.parseLong(topid.trim());
+        } catch (Exception e) {
+            throw new Exception("非法榜单 id: " + topid); // 未校验时这里会抛 NumberFormatException（英文异常直达用户）
+        }
         JSONObject param = new JSONObject();
-        param.put("topid", Long.parseLong(topid));
+        param.put("topid", tid);
         param.put("num", PAGE_SIZE);
         param.put("period", period);
         JSONObject toplist = new JSONObject();

@@ -117,17 +117,22 @@ public class LxSourceFragment extends BaseFloatFragment {
         Uri uri = data != null ? data.getData() : null;
         if (uri == null) return;
         String hintName = queryDisplayName(uri);
+        // 子线程不能碰 requireContext()：先取 application context，避免导入后立即退出页面时线程崩
+        final android.content.Context appCtx = requireContext().getApplicationContext();
         new Thread(() -> {
-            final String err = LxScriptStore.get(requireContext())
-                    .saveFromStream(requireContext(), uri, hintName);
+            final String err = LxScriptStore.get(appCtx)
+                    .saveFromStream(appCtx, uri, hintName);
             if (getActivity() == null) return;
             getActivity().runOnUiThread(() -> {
+                if (!isAdded()) return;
                 if (err == null) {
-                    Toast.makeText(requireContext(), "脚本已导入并启用", Toast.LENGTH_SHORT).show();
+                    // 同名脚本再导入时 runtime 只比文件名会继续跑旧内容，必须强制作废旧引擎
+                    LxScriptRuntime.getInstance(appCtx).reset();
+                    Toast.makeText(appCtx, "脚本已导入并启用", Toast.LENGTH_SHORT).show();
                 } else {
-                    Toast.makeText(requireContext(), err, Toast.LENGTH_LONG).show();
+                    Toast.makeText(appCtx, err, Toast.LENGTH_LONG).show();
                 }
-                if (isAdded()) rebuildList();
+                rebuildList();
             });
         }, "LxImport").start();
     }

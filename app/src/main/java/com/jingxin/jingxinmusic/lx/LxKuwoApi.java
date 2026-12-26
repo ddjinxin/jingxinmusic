@@ -154,10 +154,24 @@ public final class LxKuwoApi {
     static String decodeName(String s) {
         if (s == null) return "";
         String r = s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-                .replace("&quot;", "\"").replace("&#39;", "'")
-                .replace("&nbsp;", " ").trim();
-        // 酷我歌手分隔符统一为顿号展示
-        return r.replace("/", "、");
+                .replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ").trim();
+        return joinArtistSlash(r);
+    }
+
+    /** 酷我多歌手用 "/" 分隔，展示上换成顿号；但 "AC/DC"、"Rock/Pop" 这类不是分隔符，不能改 */
+    private static String joinArtistSlash(String s) {
+        if (s.indexOf('/') < 0) return s;
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '/' && i > 0 && i + 1 < s.length()
+                    && (s.charAt(i - 1) > 0x7F || s.charAt(i + 1) > 0x7F)) {
+                sb.append('、');
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     private LxKuwoApi() {
