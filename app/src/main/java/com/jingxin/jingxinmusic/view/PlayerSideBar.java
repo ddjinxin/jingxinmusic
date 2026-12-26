@@ -24,22 +24,23 @@ import com.jingxin.jingxinmusic.ui.PlaylistPopupUI;
 import com.jingxin.jingxinmusic.util.ThemeColors;
 
 /**
- * 播放页侧边栏（全风格共用：经典/唱机/轮播/沉浸/拼贴/电台 × 横竖屏）
+ * 侧边栏（全风格共用：经典/唱机/轮播/沉浸/拼贴/电台 × 横竖屏）
  *
  * 结构（替代原 PlayerTopBar 顶部横栏）：
- * 屏幕左缘悬浮竖排 1+5 分组（隔断隔开）：
+ * 根据设置项 popup_direction（0 左 / 1 上 / 2 右）贴边展示：
+ * 左：竖排贴左缘；上：横排贴顶水平居中；右：竖排贴右缘。
+ * 按钮分组（隔断隔开）：
  * [返回] —— 隔断 —— [音效][歌词动效][歌词搜索][频谱][装扮]
  * - 每键为「图标 + 微标签」单元格；五键密集成组，键距 0.45×键径
  * - 电台态（setRadioMode）仅保留返回+音效两键（隔断隐藏），紧凑收纳
- * - 面板视觉：近贴左缘胶囊（左侧两角直角、右侧两角圆），昼夜底色 +
+ * - 面板视觉：近贴屏缘胶囊（贴边侧两角直角，对面两角圆），昼夜底色 +
  *   封面主色渐变渗透 + 1px 高光描边；日夜切换原地换肤
  * - 按压反馈：默认透明，按下亮起动态主题强调色 LED 圆环+淡填充
  * - 显示/隐藏规则与旧顶栏完全一致：applyControlsHidden 驱动、点屏呼出、电台长按呼出
- * - 几何：面板高抱紧内容（横竖屏同规则）
+ * - 几何：面板高抱紧内容（各方向同规则）
  * - 日夜染色：夜间原图标（白色），白天染主题深色；标签/隔断同步换色
  */
 public class PlayerSideBar extends LinearLayout {
-
     /** 按钮事件（页面只管视图，动作全部回调宿主） */
     public interface Listener {
         default void onBack() {}
@@ -50,7 +51,7 @@ public class PlayerSideBar extends LinearLayout {
         default void onOutfit() {}
     }
 
-    /** 单键单元格：图标（键框/热区）+ 下方微标签 */
+    /** 单键单元格：竖排 = 图标上/标签下；横排 = 图标左/标签右（setHorizontal 切换） */
     private static final class Cell extends LinearLayout {
         final ImageView icon;
         final TextView label;
@@ -67,6 +68,14 @@ public class PlayerSideBar extends LinearLayout {
             label.setIncludeFontPadding(false);
             addView(label, new LayoutParams(
                     LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        }
+        /** 排布方向切换（幂等）：横排时标签在图标右侧、行内垂直居中（间隙由几何层 labelGap 控制） */
+        void setHorizontal(boolean horizontal) {
+            setOrientation(horizontal ? HORIZONTAL : VERTICAL);
+            setGravity(horizontal ? Gravity.CENTER_VERTICAL : Gravity.CENTER_HORIZONTAL);
+            label.setLayoutParams(new LayoutParams(
+                    horizontal ? LayoutParams.WRAP_CONTENT : LayoutParams.MATCH_PARENT,
+                    LayoutParams.WRAP_CONTENT));
         }
     }
 
@@ -92,6 +101,8 @@ public class PlayerSideBar extends LinearLayout {
     private boolean night = true;
     /** 动画目标可见态（动画中真实 visibility 尚未落位，追踪防抖） */
     private int pendingVisibility = View.VISIBLE;
+    /** 弹出方向（0 左 / 1 上 / 2 右）：几何/角型/滑入轴统一由它驱动；applyGeometry 时从设置现读 */
+    private int dir = com.jingxin.jingxinmusic.ui.PlaylistPopupUI.DIR_LEFT;
 
     /** 展开/收缩动画时长 */
     private static final long ANIM_DURATION_MS = 200L;
@@ -102,9 +113,9 @@ public class PlayerSideBar extends LinearLayout {
     /** 微标签字号（占键径比例） */
     private static final float LABEL_RATIO = 0.22f;
 
-    /** 滑入动画起点：面板整体宽 + 悬浮边距（从屏外滑入，图标无形变） */
+    /** 滑入动画起点：面板贴边轴尺寸 + 悬浮边距（从屏外滑入，图标无形变） */
     private int slideFrom = 0;
-    /** 悬浮边距（近贴左缘） */
+    /** 悬浮边距（近贴屏缘） */
     private int floatMargin = 0;
 
     private static final long FADE_DELAY_MS = 5000L;
@@ -123,10 +134,11 @@ public class PlayerSideBar extends LinearLayout {
     public PlayerSideBar(Context context, AttributeSet attrs) { super(context, attrs); init(); }
 
     private void init() {
+        // 方向在 applyGeometry 时才确定（依赖设置项），先按默认竖排；上方向时切横排重排子视图
         setOrientation(VERTICAL);
         setGravity(Gravity.CENTER); // 键整体在面板内水平+垂直居中
 
-        // 竖排 1+5 分组：返回 / 隔断 / 音效~装扮五键簇
+        // 1+5 分组：返回 / 隔断 / 音效~装扮五键簇（顺序同视觉：竖排自上而下、横排自左向右）
         addView(cBack, new LayoutParams(0, 0));
         addView(divider, new LayoutParams(0, 0));
         for (Cell c : new Cell[]{cEffect, cLyricFx, cSearch, cSpectrum, cOutfit}) {
@@ -190,12 +202,11 @@ public class PlayerSideBar extends LinearLayout {
         divider.setVisibility(radio ? View.GONE : View.VISIBLE);
     }
 
-    /** 面板底：近贴左缘胶囊（左侧两角直角、右侧两角圆；昼夜 80% 底 + 1px 高光描边 + 封面主色渐变 60% 渗透） */
+    /** 面板底：贴屏缘胶囊（贴边侧两角直角、对侧两角圆；昼夜 80% 底 + 1px 高光描边 + 封面主色渐变 60% 渗透） */
     private void applyPanelBackground() {
         float density = getResources().getDisplayMetrics().density;
         float r = 16 * density;
-        // 8 元素顺序：左上X/Y、右上X/Y、右下X/Y、左下X/Y；左侧两角直角贴屏缘，右侧两角圆
-        float[] radii = new float[]{0, 0, r, r, r, r, 0, 0};
+        float[] radii = com.jingxin.jingxinmusic.ui.PlaylistPopupUI.cornerRadii(dir, r);
         GradientDrawable base = new GradientDrawable();
         base.setCornerRadii(radii);
         base.setColor(night ? 0xCC101010 : 0xCCF2F2F0);
@@ -240,42 +251,71 @@ public class PlayerSideBar extends LinearLayout {
     }
 
     /**
-     * 侧栏几何：1+5 分组竖排，近贴左缘、垂直居中。
-     * 键框宽 = 图标框；单元格高 = 键框 + 微标签；面板宽 = 键框 + 内边距；
-     * 高 = 返回格 + 隔断（含留白）+ 五格密集簇 + 内边距；电台态无隔断同公式紧凑。
-     * 左侧两角直角、右侧两角圆。
+     * 侧栏几何：1+5 分组，按弹出方向（设置 popup_direction）排布。
+     * 左/右：竖排贴左/右缘、垂直居中；上：横排贴顶、水平居中。
+     * 键框宽 = 图标框；竖排单元格高 = 键框 + 微标签（标签在下）；
+     * 横排单元格宽 = 键框 + 微标签（标签在右）。面板贴屏缘侧两角直角、对侧两角圆。
      */
     public void applyGeometry(int width, int height, boolean landscape,
                               float density, int systemTopInset) {
+        // 方向现读设置（设置页切换后重进播放页即生效；同方向重复应用无副作用）
+        dir = com.jingxin.jingxinmusic.ui.PlaylistPopupUI.popupDirection(getContext());
+        boolean horizontal = (dir == com.jingxin.jingxinmusic.ui.PlaylistPopupUI.DIR_TOP);
+        // 排布方向切换（只在方向变化时重排，避免每次几何都 setOrientation 触发重测）
+        if (horizontal != (getOrientation() == HORIZONTAL)) {
+            setOrientation(horizontal ? HORIZONTAL : VERTICAL);
+        }
+
         float rBack = (height < 700) ? 0.048f : (height <= 1200) ? 0.055f : 0.060f;
         float rBackTop = landscape ? rBack + 0.005f : rBack;
         float aspectFactor = 1f + Math.max(0f, (width / (float) height - 1.78f) / 3f);
-        // 六键统一尺寸 = 返回键尺寸（1.3 倍基准；竖屏收至 0.73，横屏收至 0.9）
-        int size = (int) (height * rBackTop * aspectFactor * 1.3f * (landscape ? 0.9f : 0.73f));
+        // 六键统一尺寸 = 返回键尺寸（1.3 倍基准；竖屏收至 0.73，横屏收至 0.9；横排顶栏再收 0.9 防过宽）
+        int size = (int) (height * rBackTop * aspectFactor * 1.3f
+                * (landscape ? 0.9f : 0.73f) * (horizontal ? 0.9f : 1f));
         int pad = (int) (density * 8);
 
         // 统一节奏：全键同内边距；装扮图形视觉偏满，内边距略增
         int padding = (int) (size * 0.11f);
         int outfitPadding = (int) (size * 0.15f);
-        // 微标签：字号随键径缩放（键框下方）
+        // 微标签：字号随键径缩放（竖排在键框下方 / 横排在键框右侧）
         int labelSize = Math.max((int) (size * LABEL_RATIO), (int) (9 * density));
         int labelGap = (int) (size * 0.05f);
 
         int gap = (int) (size * GAP_RATIO);
         int divSpace = (int) (size * DIVIDER_SPACE_RATIO);
-        int divH = Math.max(1, (int) (density * 1.2f));
+        int divDim = Math.max(1, (int) (density * 1.2f)); // 隔断粗细
         floatMargin = (int) (density * 3);
 
-        // 单元格几何：图标键框 + 标签
-        int cellH = size + labelGap + labelSize;
+        // 单元格几何与标签跟随方向：竖排 = 键框上/标签下；横排 = 键框左/标签右
+        int cellH = size + labelGap + labelSize;                     // 竖排单元格高
+        int cellW = 0;                                               // 横排单元格宽（逐格按实际文字宽度精确算）
+        if (horizontal) {
+            android.text.TextPaint tp = new android.text.TextPaint();
+            tp.setTextSize(labelSize);
+            int widest = 0;
+            for (Cell c : new Cell[]{cBack, cEffect, cLyricFx, cSearch, cSpectrum, cOutfit}) {
+                widest = Math.max(widest, (int) android.text.Layout.getDesiredWidth(c.label.getText(), tp));
+            }
+            cellW = size + labelGap + widest;                        // 键框 + 间隙 + 实际最宽文字
+        }
         for (Cell c : new Cell[]{cBack, cEffect, cLyricFx, cSearch, cSpectrum, cOutfit}) {
+            c.setHorizontal(horizontal);
             LayoutParams cp = (LayoutParams) c.getLayoutParams();
-            cp.width = size;
-            cp.height = cellH;
-            cp.gravity = Gravity.CENTER_HORIZONTAL;
+            cp.width = horizontal ? cellW : size;
+            cp.height = horizontal ? size : cellH;
+            cp.gravity = horizontal ? Gravity.CENTER_VERTICAL : Gravity.CENTER_HORIZONTAL;
             cp.weight = 0;
-            cp.topMargin = 0;
-            cp.bottomMargin = gap;
+            if (horizontal) {
+                cp.leftMargin = 0;
+                cp.rightMargin = gap;
+                cp.topMargin = 0;
+                cp.bottomMargin = 0;
+            } else {
+                cp.topMargin = 0;
+                cp.bottomMargin = gap;
+                cp.leftMargin = 0;
+                cp.rightMargin = 0;
+            }
             c.setLayoutParams(cp);
             LayoutParams ip = (LayoutParams) c.icon.getLayoutParams();
             ip.width = size;
@@ -285,37 +325,85 @@ public class PlayerSideBar extends LinearLayout {
             int pAll = (c == cOutfit) ? outfitPadding : padding;
             c.icon.setPadding(pAll, pAll, pAll, pAll);
         }
-        // 返回格底隙：电台态无隔断，直接用键距；普通态用隔断留白
+        // 返回格尾隙：电台态无隔断，直接用键距；普通态用隔断留白（竖排底隙 / 横排右隙）
         LayoutParams bp = (LayoutParams) cBack.getLayoutParams();
-        bp.bottomMargin = radioMode ? gap : divSpace;
+        if (horizontal) {
+            bp.rightMargin = radioMode ? gap : divSpace;
+            bp.bottomMargin = 0;
+        } else {
+            bp.bottomMargin = radioMode ? gap : divSpace;
+            bp.rightMargin = 0;
+        }
         cBack.setLayoutParams(bp);
-        // 隔断：宽占键径 70%，居中，下连功能簇
+        // 隔断：竖排横线（宽占键径 70%）居中；横排竖线（高占键径 70%）居中
         LayoutParams dp = (LayoutParams) divider.getLayoutParams();
-        dp.width = (int) (size * 0.7f);
-        dp.height = divH;
-        dp.gravity = Gravity.CENTER_HORIZONTAL;
-        dp.bottomMargin = divSpace;
+        if (horizontal) {
+            dp.width = divDim;
+            dp.height = (int) (size * 0.7f);
+            dp.gravity = Gravity.CENTER_VERTICAL;
+            dp.rightMargin = divSpace;
+            dp.bottomMargin = 0;
+        } else {
+            dp.width = (int) (size * 0.7f);
+            dp.height = divDim;
+            dp.gravity = Gravity.CENTER_HORIZONTAL;
+            dp.bottomMargin = divSpace;
+            dp.rightMargin = 0;
+        }
         divider.setLayoutParams(dp);
-        // 功能簇五键：末键无底隙
+        // 功能簇五键：末键无尾隙
         LayoutParams op = (LayoutParams) cOutfit.getLayoutParams();
-        op.bottomMargin = 0;
+        if (horizontal) op.rightMargin = 0;
+        else op.bottomMargin = 0;
         cOutfit.setLayoutParams(op);
 
-        // 面板宽高：高 = 六格 + 隔断（含双侧留白）+ 功能簇四间隙；电台态两键无隔断同公式
-        int panelW = size + pad * 2;
+        // 面板尺寸：竖排宽 = 键框+边距、高 = 六格+隔断（含双侧留白）+功能簇四间隙；横排对调
+        int panelW;
         int panelH;
         if (radioMode) {
-            panelH = pad * 2 + cellH * 2 + gap;
+            // 电台态两键无隔断同公式紧凑
+            if (horizontal) {
+                panelW = pad * 2 + cellW * 2 + gap;
+                panelH = size + pad * 2;
+            } else {
+                panelW = size + pad * 2;
+                panelH = pad * 2 + cellH * 2 + gap;
+            }
             LayoutParams ep = (LayoutParams) cEffect.getLayoutParams();
-            ep.bottomMargin = 0;
+            if (horizontal) {
+                ep.rightMargin = 0;
+                ep.bottomMargin = 0;
+            } else {
+                ep.bottomMargin = 0;
+                ep.rightMargin = 0;
+            }
             cEffect.setLayoutParams(ep);
         } else {
-            panelH = pad * 2 + cellH * 6 + divSpace * 2 + divH + gap * 4;
+            if (horizontal) {
+                panelW = pad * 2 + cellW * 6 + divSpace * 2 + divDim + gap * 4;
+                panelH = size + pad * 2;
+            } else {
+                panelW = size + pad * 2;
+                panelH = pad * 2 + cellH * 6 + divSpace * 2 + divDim + gap * 4;
+            }
             LayoutParams ep = (LayoutParams) cEffect.getLayoutParams();
-            ep.bottomMargin = gap;
+            if (horizontal) {
+                ep.rightMargin = gap;
+                ep.bottomMargin = 0;
+            } else {
+                ep.bottomMargin = gap;
+                ep.rightMargin = 0;
+            }
             cEffect.setLayoutParams(ep);
         }
-        slideFrom = -(panelW + floatMargin);
+        // 滑入起点：竖排沿 X 轴（左负/右正），上方向沿 Y 轴（负）
+        if (dir == com.jingxin.jingxinmusic.ui.PlaylistPopupUI.DIR_RIGHT) {
+            slideFrom = panelW + floatMargin;
+        } else if (horizontal) {
+            slideFrom = -(panelH + floatMargin);
+        } else {
+            slideFrom = -(panelW + floatMargin);
+        }
 
         setPadding(pad, pad, pad, pad);
         FrameLayout.LayoutParams lp = getLayoutParams() instanceof FrameLayout.LayoutParams
@@ -323,11 +411,27 @@ public class PlayerSideBar extends LinearLayout {
                 : new FrameLayout.LayoutParams(0, 0);
         lp.width = panelW;
         lp.height = panelH;
-        lp.gravity = Gravity.START | Gravity.CENTER_VERTICAL;
-        lp.leftMargin = floatMargin;
-        lp.topMargin = 0;
-        lp.bottomMargin = 0;
-        lp.rightMargin = 0;
+        // 贴边对齐：左 = START+左缘边距 / 上 = TOP+水平居中（顶用状态栏下移见 topMargin）/ 右 = END+右缘边距
+        if (dir == com.jingxin.jingxinmusic.ui.PlaylistPopupUI.DIR_TOP) {
+            lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            // 顶边距与左方向左边距完全一致（沉浸式内容延伸到屏顶，不再叠加状态栏 inset）
+            lp.topMargin = floatMargin;
+            lp.leftMargin = 0;
+            lp.rightMargin = 0;
+            lp.bottomMargin = 0;
+        } else if (dir == com.jingxin.jingxinmusic.ui.PlaylistPopupUI.DIR_RIGHT) {
+            lp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+            lp.rightMargin = floatMargin;
+            lp.leftMargin = 0;
+            lp.topMargin = 0;
+            lp.bottomMargin = 0;
+        } else {
+            lp.gravity = Gravity.START | Gravity.CENTER_VERTICAL;
+            lp.leftMargin = floatMargin;
+            lp.topMargin = 0;
+            lp.bottomMargin = 0;
+            lp.rightMargin = 0;
+        }
         setLayoutParams(lp);
     }
 
@@ -370,9 +474,10 @@ public class PlayerSideBar extends LinearLayout {
         super.onDetachedFromWindow();
     }
 
-    /** 变换复位（动画取消/结束时把属性归位，避免停在半途） */
+    /** 变换复位（动画取消/结束时把属性归位，避免停在半途；两轴都清） */
     private void resetTransform() {
         setTranslationX(0f);
+        setTranslationY(0f);
         setAlpha(1f);
     }
 
@@ -395,12 +500,14 @@ public class PlayerSideBar extends LinearLayout {
         pendingVisibility = visibility;
         animate().cancel();
         resetTransform();
+        boolean vertical = (dir == com.jingxin.jingxinmusic.ui.PlaylistPopupUI.DIR_TOP);
         if (visibility == View.VISIBLE) {
-            // 展开：从屏外整体滑入（translationX，图标无形变）+ 淡显
-            setTranslationX(slideFrom);
+            // 展开：从屏外整体滑入（贴边轴向，图标无形变）+ 淡显
+            if (vertical) setTranslationY(slideFrom);
+            else setTranslationX(slideFrom);
             setAlpha(0f);
             super.setVisibility(View.VISIBLE);
-            animate().translationX(0f).alpha(1f).setDuration(ANIM_DURATION_MS)
+            animate().translationX(0f).translationY(0f).alpha(1f).setDuration(ANIM_DURATION_MS)
                     .withEndAction(() -> {
                         resetTransform();
                         scheduleFade(); // 展开后静置 5 秒淡到 10%
@@ -412,10 +519,15 @@ public class PlayerSideBar extends LinearLayout {
                 super.setVisibility(visibility);
                 return;
             }
-            animate().translationX(slideFrom).alpha(0f).setDuration(ANIM_DURATION_MS)
+            if (vertical) animate().translationY(slideFrom).alpha(0f).setDuration(ANIM_DURATION_MS)
                     .withEndAction(() -> {
                         resetTransform();
                         // 期间若又请求显示，pendingVisibility 已变，不落位隐藏
+                        if (pendingVisibility == visibility) super.setVisibility(visibility);
+                    });
+            else animate().translationX(slideFrom).alpha(0f).setDuration(ANIM_DURATION_MS)
+                    .withEndAction(() -> {
+                        resetTransform();
                         if (pendingVisibility == visibility) super.setVisibility(visibility);
                     });
         }
