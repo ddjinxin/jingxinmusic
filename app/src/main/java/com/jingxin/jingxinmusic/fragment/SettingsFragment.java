@@ -50,6 +50,8 @@ public class SettingsFragment extends BaseFloatFragment {
     public static final String KEY_RADIO_PROBE = "radio_probe";
     public static final String KEY_BOOT_AUTO_START = "boot_auto_start";
     public static final String KEY_AUTO_HIDE_CONTROLS_SECONDS = "auto_hide_controls_seconds";
+    /** 播放页侧栏按钮弹窗的弹出方向：0 左（默认）/ 1 上 / 2 右 */
+    public static final String KEY_POPUP_DIRECTION = "popup_direction";
     /** 对外共享：把歌词复制到 Download/lyrics/ 供乐酷桌面等读取（默认开） */
     public static final String KEY_LYRIC_SHARE = com.jingxin.jingxinmusic.util.LyricPublicUtil.KEY_LYRIC_SHARE;
     /** 自动隐藏播放栏：不隐藏 */
@@ -305,6 +307,7 @@ public class SettingsFragment extends BaseFloatFragment {
         setupLyricShareSwitch(view);
         setupBootAutoStartSwitch(view);
         setupAutoHideControls(view);
+        setupPopupDirection(view);
         setupLyricColorSelector(view);
         setupLyricSize(view);
         setupTitleSize(view);
@@ -1323,6 +1326,57 @@ public class SettingsFragment extends BaseFloatFragment {
                 int sec = values[pos];
                 requireContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                         .edit().putInt(KEY_AUTO_HIDE_CONTROLS_SECONDS, sec).apply();
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) {}
+        });
+    }
+
+    // ========== 播放页弹窗弹出位置（左 / 上 / 右） ==========
+
+    private void setupPopupDirection(View view) {
+        android.widget.Spinner spinnerPopupDirection = view.findViewById(R.id.spinner_popup_direction);
+        applyItemTheme((TextView) view.findViewById(R.id.tv_popup_direction_title),
+                (TextView) view.findViewById(R.id.tv_popup_direction_desc));
+
+        // 选项：左 / 上 / 右（索引即存储值）
+        final String[] labels = {"左", "上", "右"};
+        ArrayAdapter<String> adapter = new ArrayAdapter<String>(requireContext(),
+                R.layout.spinner_item_theme, labels) {
+            @Override
+            public View getView(int position, View convertView, android.view.ViewGroup parent) {
+                View v = super.getView(position, convertView, parent);
+                ((TextView) v).setTextColor(isNightMode ? ThemeColors.nightTextPrimary() : ThemeColors.dayTextPrimary());
+                return v;
+            }
+            @Override
+            public View getDropDownView(int position, View convertView, android.view.ViewGroup parent) {
+                View v = super.getDropDownView(position, convertView, parent);
+                ((TextView) v).setTextColor(isNightMode ? ThemeColors.nightTextPrimary() : ThemeColors.dayTextPrimary());
+                return v;
+            }
+        };
+        adapter.setDropDownViewResource(R.layout.spinner_dropdown_item_theme);
+        spinnerPopupDirection.setAdapter(adapter);
+
+        // 回显当前值（越界归左）
+        SharedPreferences prefs = requireContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        int current = prefs.getInt(KEY_POPUP_DIRECTION, 0);
+        if (current < 0 || current > 2) current = 0;
+        spinnerPopupDirection.setSelection(current);
+
+        // 下拉弹窗背景随主题
+        spinnerPopupDirection.setPopupBackgroundDrawable(new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.BOTTOM_TOP,
+                new int[]{ isNight() ? 0xFF2A2A2E : 0xFFFFFFFF, isNight() ? 0xFF2A2A2E : 0xFFFFFFFF }));
+        spinnerPopupDirection.setBackgroundTintList(android.content.res.ColorStateList.valueOf(
+                isNight() ? ThemeColors.nightTextSecondary() : ThemeColors.dayTextSecondary()));
+
+        // 选择即写盘，播放页下一次弹窗按新方向弹出（无需重启）
+        spinnerPopupDirection.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(android.widget.AdapterView<?> parent, android.view.View v, int pos, long id) {
+                requireContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit().putInt(KEY_POPUP_DIRECTION, pos).apply();
             }
             @Override public void onNothingSelected(android.widget.AdapterView<?> parent) {}
         });

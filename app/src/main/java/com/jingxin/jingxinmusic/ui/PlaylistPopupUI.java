@@ -46,6 +46,34 @@ public final class PlaylistPopupUI {
 
     private PlaylistPopupUI() {}
 
+    /** 贴屏缘弹出方向（设置项 popup_direction）：播放页侧栏面板与五个选择弹窗共同遵循 */
+    public static final int DIR_LEFT = 0;   // 贴左缘、垂直居中（默认）
+    public static final int DIR_TOP = 1;    // 贴顶、水平居中
+    public static final int DIR_RIGHT = 2;  // 贴右缘、垂直居中
+    /** 设置项 key（与 SettingsFragment.KEY_POPUP_DIRECTION 同值） */
+    static final String PREF_KEY_POPUP_DIRECTION = "popup_direction";
+
+    /** 读取弹窗方向：越界/异常归左 */
+    public static int popupDirection(Context ctx) {
+        int d = ctx.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
+                .getInt(PREF_KEY_POPUP_DIRECTION, DIR_LEFT);
+        return (d < DIR_LEFT || d > DIR_RIGHT) ? DIR_LEFT : d;
+    }
+
+    /** 方向 → PopupWindow gravity */
+    public static int popupGravity(int dir) {
+        if (dir == DIR_TOP) return Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        if (dir == DIR_RIGHT) return Gravity.END | Gravity.CENTER_VERTICAL;
+        return Gravity.START | Gravity.CENTER_VERTICAL;
+    }
+
+    /** 方向 → 圆角数组（8 元素：左上XY、右上XY、右下XY、左下XY；贴屏缘边直角、对面两角圆） */
+    public static float[] cornerRadii(int dir, float r) {
+        if (dir == DIR_RIGHT) return new float[]{r, r, 0, 0, 0, 0, r, r}; // 右直角，左两角圆
+        if (dir == DIR_TOP) return new float[]{0, 0, 0, 0, r, r, r, r};   // 上直角，下两角圆
+        return new float[]{0, 0, r, r, r, r, 0, 0};                      // 左直角，右两角圆
+    }
+
     /** 已展示的弹窗句柄：持有容器引用，供日夜切换原地刷新（不重建视图） */
     public static final class Panel {
         public final PopupWindow popup;
@@ -53,13 +81,20 @@ public final class PlaylistPopupUI {
         private final float sf;
         private final float density;
         private boolean night;
+        /** 弹出方向：换肤时按同方向重建底色角型 */
+        private final int dir;
 
         Panel(PopupWindow popup, LinearLayout container, float sf, float density, boolean night) {
+            this(popup, container, sf, density, night, DIR_LEFT);
+        }
+
+        Panel(PopupWindow popup, LinearLayout container, float sf, float density, boolean night, int dir) {
             this.popup = popup;
             this.container = container;
             this.sf = sf;
             this.density = density;
             this.night = night;
+            this.dir = dir;
         }
 
         public boolean isShowing() {
@@ -74,7 +109,7 @@ public final class PlaylistPopupUI {
         public void refreshTheme(boolean night) {
             if (night == this.night) return;
             this.night = night;
-            container.setBackground(background(density, sf, night));
+            container.setBackground(background(density, sf, night, dir));
             refreshChildren(container, night);
         }
 
@@ -317,19 +352,77 @@ public final class PlaylistPopupUI {
         return new Panel(popup, card, 1f, density, night);
     }
 
-    /** 通用单列弹窗：列表装入限高 ScrollView → 贴左垂直居中展示；返回句柄供日夜换肤 */
+    /** 通用单列弹窗：列表装入限高 ScrollView → 贴左垂直居中展示；返回句柄供日夜换肤（非播放页调用统一贴左） */
     public static Panel showListPanel(Context ctx, View anchor, PopupWindow popup, LinearLayout container,
                                       LinearLayout list, float sf, boolean night, int maxListH) {
+        return showListPanel(ctx, anchor, popup, container, list, sf, night, maxListH, DIR_LEFT);
+    }
+
+    /** 通用单列弹窗（指定弹出方向）：容器由 container() 按左向建底，这里按实际方向重设角型；上方向条目横铺流式 */
+    public static Panel showListPanel(Context ctx, View anchor, PopupWindow popup, LinearLayout container,
+                                      LinearLayout list, float sf, boolean night, int maxListH, int dir) {
         // 乐酷悬浮态：限高按悬浮窗算（弹窗是子窗口，超高会溢出到桌面）
         int fh = floatHeightPx();
         if (fh > 0) maxListH = Math.min(maxListH, (int) (fh * 0.85f));
-        int width = attachList(ctx, container, list, sf, maxListH);
+        int width;
+        if (dir == DIR_TOP) {
+            // 顶部横向铺开：条目改流式布局自动换行（音效/动效/频谱/装扮等纯选项弹窗）
+            width = attachFlowList(ctx, container, list, sf, maxListH);
+        } else {
+            width = attachList(ctx, container, list, sf, maxListH);
+        }
         float density = ctx.getResources().getDisplayMetrics().density;
+        container.setBackground(background(density, sf, night, dir));
         configure(popup, container, width, density, sf);
         if (anchor != null) {
-            showPopupSafe(popup, anchor, Gravity.START | Gravity.CENTER_VERTICAL, 0, 0);
+            // 顶部弹出：y 偏移 = 侧栏悬浮边距（floatMargin 3dp，与 PlayerSideBar 一致），贴顶边距对齐
+            int yOffset = (dir == DIR_TOP) ? (int) (3 * density) : 0;
+            showPopupSafe(popup, anchor, popupGravity(dir), 0, yOffset);
         }
-        return new Panel(popup, container, sf, density, night);
+        return new Panel(popup, container, sf, density, night, dir);
+    }
+
+    /**
+     * 顶部形态：标题摘下来放行首，标题 + 条目固定单行横排（不换行），装入 HorizontalScrollView，
+     * 超出弹窗宽（页宽 80%）则横向滚动。返回定宽弹窗宽度。
+     */
+    private static int attachFlowList(Context ctx, LinearLayout container, LinearLayout list,
+                                      float sf, int maxListH) {
+        DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+        float density = dm.density;
+        // 弹窗定宽：页宽（悬浮态为悬浮窗宽）的 80%
+        int base = dm.widthPixels;
+        int fw = floatWidthPx();
+        if (fw > 0) base = fw;
+        int width = (int) (base * 0.80f);
+
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        // 标题从容器头部摘下，放行首左侧（原 container() 钉在顶部的标题移入行内）
+        if (container.getChildCount() > 0 && container.getChildAt(0) instanceof TitleView) {
+            TitleView title = (TitleView) container.getChildAt(0);
+            container.removeViewAt(0);
+            title.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            title.setPadding(0, 0, (int) (10 * density * sf), 0);
+            row.addView(title, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        }
+        // 逐条搬入单行（list 仅作构建容器，弃用）
+        for (int i = list.getChildCount() - 1; i >= 0; i--) {
+            View it = list.getChildAt(i);
+            list.removeViewAt(i);
+            row.addView(it);
+        }
+        android.widget.HorizontalScrollView scroller = new android.widget.HorizontalScrollView(ctx);
+        scroller.setFillViewport(false);
+        scroller.setHorizontalScrollBarEnabled(false);
+        scroller.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        scroller.addView(row, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+        container.addView(scroller, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        return width;
     }
 
     // ==================== 回收式列表（大列表专用，行复用防主线程卡顿） ====================
@@ -496,6 +589,12 @@ public final class PlaylistPopupUI {
         return new Panel(popup, container, sf, density, night);
     }
 
+    /** 同上（带弹出方向，换肤时维持同方向角型） */
+    public static Panel panel(PopupWindow popup, LinearLayout container, float sf, float density,
+                              boolean night, int dir) {
+        return new Panel(popup, container, sf, density, night, dir);
+    }
+
     // ==================== 视觉构件（与首页同规格） ====================
 
     /** 缩放系数：竖屏 0.0188 / 横屏 0.03 屏高锚点，基准 16sp；所有弹窗共用同一字号（超高内容交给列表滚动）。
@@ -521,17 +620,23 @@ public final class PlaylistPopupUI {
         return night ? ThemeColors.nightTabActive() : ThemeColors.dayTabActive();
     }
 
-    /** 双层背景：底层昼 90% 浅白 / 夜 90% 黑，顶层封面主色渐变 60% 渗透 */
+    /** 双层背景：底层昼 90% 浅白 / 夜 90% 黑，顶层封面主色渐变 60% 渗透（默认贴左） */
     public static LayerDrawable background(float density, float sf, boolean night) {
+        return background(density, sf, night, DIR_LEFT);
+    }
+
+    /** 双层背景（按弹出方向）：贴屏缘那条边直角、对面两角圆 */
+    public static LayerDrawable background(float density, float sf, boolean night, int dir) {
         float r = 16 * density * sf;
+        float[] radii = cornerRadii(dir, r);
         GradientDrawable base = new GradientDrawable();
-        base.setCornerRadii(new float[]{0, 0, r, r, r, r, 0, 0});
+        base.setCornerRadii(radii);
         base.setColor(night ? 0xE6101010 : 0xE6F2F2F0);
         int dominant = ThemeColors.getDominantColor();
         GradientDrawable grad = (dominant != -1)
                 ? ThemeColors.bgGradientDynamic(night, dominant)
                 : ThemeColors.bgGradient(night);
-        grad.setCornerRadii(new float[]{0, 0, r, r, r, r, 0, 0});
+        grad.setCornerRadii(radii);
         grad.setAlpha(153);
         return new LayerDrawable(new android.graphics.drawable.Drawable[]{base, grad});
     }

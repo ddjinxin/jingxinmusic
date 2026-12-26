@@ -2053,14 +2053,14 @@ public class PlayerFragment extends BaseFloatFragment {
         return false;
     }
 
-    /** 顶栏弹窗统一出口：公共构件装配 + 贴左垂直居中 + 记录句柄供日夜换肤 */
+    /** 播放页弹窗统一出口：公共构件装配 + 按设置方向弹出（贴边/gravity/角型/横铺统一）+ 记录句柄供日夜换肤 */
     private PlaylistPopupUI.Panel showPlayerListPanel(android.widget.PopupWindow popup, Context ctx,
                                                       android.widget.LinearLayout container,
                                                       android.widget.LinearLayout list, float sf) {
         int viewH = getAvailableScreenHeight();
         if (viewH <= 0) viewH = getResources().getDisplayMetrics().heightPixels;
         activePanel = PlaylistPopupUI.showListPanel(ctx, mRootView, popup, container, list, sf,
-                isNightMode, (int) (viewH * 0.80f));
+                isNightMode, (int) (viewH * 0.80f), PlaylistPopupUI.popupDirection(ctx));
         return activePanel;
     }
 
@@ -2436,9 +2436,12 @@ public class PlayerFragment extends BaseFloatFragment {
             lyricSearchPopup.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
         }
         lyricSearchPopup.setElevation(8 * density * sf);
+        // 与侧栏方向同步（设置项 popup_direction）：位置与角型跟随
+        int popupDir = PlaylistPopupUI.popupDirection(ctx);
+        container.setBackground(PlaylistPopupUI.background(density, sf, isNightMode, popupDir));
         PlaylistPopupUI.showPopupSafe(lyricSearchPopup, mRootView,
-                android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL, 0, 0);
-        activePanel = PlaylistPopupUI.panel(lyricSearchPopup, container, sf, density, isNightMode);
+                PlaylistPopupUI.popupGravity(popupDir), 0, 0);
+        activePanel = PlaylistPopupUI.panel(lyricSearchPopup, container, sf, density, isNightMode, popupDir);
 
         // 异步搜索（传入当前歌曲时长用于排序，优先用ExoPlayer真实时长）
         final String searchTitle = cleanTitle;
