@@ -19,18 +19,31 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+/* 逐请求/逐调用日志：Release 构建（-DNDEBUG）下整体关掉 */
+#ifndef NDEBUG
+#define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
+#else
+#define LOGD(...) ((void) 0)
+#endif
 
-/** 引擎会话：互斥锁保护（简单起见引擎专用线程 + 锁双保险） */
+/** 引擎会话：互斥锁保护（引擎固定在专用线程调用，锁作双保险） */
 typedef struct {
     pthread_mutex_t lock;
     JSRuntime *rt;
     JSContext *ctx;
-    int valid;
+    volatile int valid;
+    volatile int interrupt; // 看门狗置位：JS 死循环时由中断回调终止执行
     jobject ref;       // GlobalRef：Java 端 LxQuickJsEngine（weak 不够，回调要长期持有）
     JavaVM *vm;
 } Engine;
 
 static JavaVM *g_vm = NULL;
+
+/** QuickJS 中断回调：返回非 0 终止当前 JS 执行（抛 InternalError 而非崩溃） */
+static int lx_interrupt_cb(JSRuntime *rt, void *opaque) {
+    Engine *e = (Engine *) opaque;
+    return e && e->interrupt;
+}
 
 /** JS 侧抛错的便捷封装（返回 JS_UNDEFINED 由调用方继续） */
 static JSValue js_throw_str(JSContext *ctx, const char *msg) {
@@ -47,7 +60,7 @@ static Engine *engine_of(JSContext *ctx) {
 
 /** 调 Java：onJsPost(String action, String json) */
 static void post_to_java(Engine *e, const char *action, const char *json) {
-    LOGI("post_to_java action=%s valid=%d", action ? action : "null", e ? e->valid : -1);
+    LOGD("post_to_java action=%s valid=%d", action ? action : "null", e ? e->valid : -1);
     if (!e || !e->ref || !e->valid) return;
     JNIEnv *env = NULL;
     int attached = 0;
@@ -115,15 +128,15 @@ static char *call_to_java_sync(Engine *e, const char *method, const char *arg) {
 static JSValue js_post(JSContext *ctx, JSValueConst this_val,
                        int argc, JSValueConst *argv) {
     Engine *e = engine_of(ctx);
-    LOGI("js_post enter argc=%d", argc);
+    LOGD("js_post enter argc=%d", argc);
     if (e && argc >= 2 && JS_IsString(argv[0]) && JS_IsString(argv[1])) {
         const char *a = JS_ToCString(ctx, argv[0]);
         const char *d = JS_ToCString(ctx, argv[1]);
         if (a && d) {
             post_to_java(e, a, d);
-            // 日志/控制台类 action 每次都贴到 logcat，便于现场排查
+            // 日志/控制台类 action 只在调试包贴到 logcat，便于现场排查
             if (strcmp(a, "console") == 0 || strcmp(a, "scriptCrash") == 0) {
-                LOGI("[js] %s %s", a, d);
+                LOGD("[js] %s %.400s", a, d);
             }
         }
         JS_FreeCString(ctx, a);
@@ -139,7 +152,7 @@ static JSValue js_call_sync(JSContext *ctx, JSValueConst this_val,
     if (e && argc >= 1 && JS_IsString(argv[0])) {
         const char *m = JS_ToCString(ctx, argv[0]);
         const char *a = argc >= 2 && JS_IsString(argv[1]) ? JS_ToCString(ctx, argv[1]) : NULL;
-        LOGI("native call: %s %s", m, a ? a : "");
+        LOGD("native call: %s %.200s", m, a ? a : "");
         char *r = call_to_java_sync(e, m, a);
         JS_FreeCString(ctx, m);
         JS_FreeCString(ctx, a);
@@ -174,7 +187,7 @@ static int install_bridge(Engine *e) {
     JS_SetPropertyFunctionList(ctx, bridge, lx_core_funcs, 3);
     JS_SetPropertyStr(ctx, global, "__LxBridge", bridge);
     JS_FreeValue(ctx, global);
-    LOGI("bridge installed");
+    LOGD("bridge installed");
     return 0;
 }
 
@@ -195,8 +208,11 @@ static Engine *engine_new(JNIEnv *env, jobject javaRef) {
     if (!e->ctx) { JS_FreeRuntime(e->rt); free(e); return NULL; }
     JS_SetRuntimeOpaque(e->rt, e);
     e->valid = 1;
+    e->interrupt = 0;
     e->ref = (*env)->NewGlobalRef(env, javaRef);
     e->vm = g_vm;
+    // CPU 看门狗：内存/栈上限拦不了死循环，中断处理器能优雅终止 JS 执行
+    JS_SetInterruptHandler(e->rt, lx_interrupt_cb, e);
     install_bridge(e);
     return e;
 }
@@ -251,6 +267,7 @@ Java_com_jingxin_jingxinmusic_lx_LxQuickJs_nativeEval(JNIEnv *env, jobject thiz,
     jstring result = NULL;
     pthread_mutex_lock(&e->lock);
     if (e->valid) {
+        e->interrupt = 0; // 清理上一次可能残留的中断标记
         JSValue v = JS_Eval(e->ctx, code, strlen(code), "<lx-script>",
                             JS_EVAL_TYPE_GLOBAL);
         if (JS_IsException(v)) {
@@ -291,6 +308,7 @@ Java_com_jingxin_jingxinmusic_lx_LxQuickJs_nativeCallGlobal2(JNIEnv *env, jobjec
     jstring result = NULL;
     pthread_mutex_lock(&e->lock);
     if (e->valid) {
+        e->interrupt = 0; // 清理上一次可能残留的中断标记
         JSValue global = JS_GetGlobalObject(e->ctx);
         JSValue fn = JS_GetPropertyStr(e->ctx, global, fname);
         if (JS_IsFunction(e->ctx, fn)) {
@@ -349,6 +367,7 @@ Java_com_jingxin_jingxinmusic_lx_LxQuickJs_nativeCallGlobal3(JNIEnv *env, jobjec
     jstring result = NULL;
     pthread_mutex_lock(&e->lock);
     if (e->valid) {
+        e->interrupt = 0; // 清理上一次可能残留的中断标记
         JSValue global = JS_GetGlobalObject(e->ctx);
         JSValue fn = JS_GetPropertyStr(e->ctx, global, fname);
         if (JS_IsFunction(e->ctx, fn)) {
@@ -358,7 +377,8 @@ Java_com_jingxin_jingxinmusic_lx_LxQuickJs_nativeCallGlobal3(JNIEnv *env, jobjec
             JSValueConst argv[3] = {v1, v2, v3};
             // 固定 3 位传参（null 位以 undefined 占位，避免位置错乱）
             JSValue ret = JS_Call(e->ctx, fn, JS_UNDEFINED, 3, argv);
-            if (JS_IsError(e->ctx, ret)) {
+            // JS_Call 抛异常返回的是 JS_EXCEPTION 而非 Error 对象，必须用 JS_IsException 判定
+            if (JS_IsException(ret)) {
                 JSValue exc = JS_GetException(e->ctx);
                 const char *msg = NULL;
                 if (JS_IsError(e->ctx, exc)) msg = JS_ToCString(e->ctx, exc);
@@ -398,4 +418,12 @@ Java_com_jingxin_jingxinmusic_lx_LxQuickJs_nativeCallGlobal3(JNIEnv *env, jobjec
 jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     g_vm = vm;
     return JNI_VERSION_1_6;
+}
+
+/** 由 Java 看门狗调用：置中断标记，下一次解释器检查点终止 JS 执行 */
+JNIEXPORT void JNICALL
+Java_com_jingxin_jingxinmusic_lx_LxQuickJs_nativeInterrupt(JNIEnv *env, jobject thiz,
+                                                           jlong handle) {
+    Engine *e = (Engine *) (intptr_t) handle;
+    if (e) e->interrupt = 1;
 }

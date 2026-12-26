@@ -34,12 +34,15 @@ import okhttp3.ResponseBody;
  * 官方插件用现代 ES 语法/接口（?.、??、Promise.any、replaceAll 等），
  * QuickJS ES2023 原生支持——不再需要语法改写层与 API 垫片（旧 WebView/Chrome61 方案已废弃）。
  * JS 初始化/调用通过 LxQuickJs JNI 桥；HTTP 由 Java OkHttp 代理异步回投；
- * 加密原语同步在 JS 调用线程执行（native 互斥锁内，短耗时可接受）。
- * 主线程单例；命令队列 + 超时；切换脚本整箱重建（旧脚本闭包/全局变量必须清干净）。
+ * 加密原语同步在引擎线程执行（native 互斥锁内，短耗时可接受）。
+ * 所有引擎操作固定跑在专用 HandlerThread（js），UI 不再承担 JS 执行；
+ * 解析回调仍回投主线程。撤卡记账在 MusicPlayerService（整曲失败终点），本类只回结果。
  */
 public final class LxScriptRuntime {
 
     private static final String TAG = "LxScriptRuntime";
+    /** release 包关闭逐请求/逐回包日志（日志里带直链与签名 token） */
+    private final boolean debug;
     private static final long HANDSHAKE_TIMEOUT = 15_000;
     private static final long REQUEST_TIMEOUT = 15_000;
     private static final long HTTP_TIMEOUT = 20_000;
@@ -62,24 +65,33 @@ public final class LxScriptRuntime {
 
     private final Context appCtx;
     private final Handler main = new Handler(Looper.getMainLooper());
+    /** 引擎专用线程：QuickJS 非线程安全，全部 JS 调用收敛于此（重逻辑不再卡主线程） */
+    private final android.os.HandlerThread jsThread;
+    private final Handler js;
 
-    private LxQuickJs engine;             // QuickJS 引擎（替代 WebView）
-    private String loadedScriptFile;      // 当前引擎内跑的脚本
-    private int state = STATE_NONE;       // NONE/LOADING/READY/FAILED
-    private String stateError;
-    private JSONObject capabilities;      // inited 握手结果 { kw:{actions,qualitys}, ... }
+    private volatile LxQuickJs engine;    // QuickJS 引擎（替代 WebView）
+    private volatile String loadedScriptFile; // 当前引擎内跑的脚本（主线程 isReady/supports 读）
+    private volatile int state = STATE_NONE;  // NONE/LOADING/READY/FAILED
+    private volatile String stateError;
+    private volatile JSONObject capabilities; // inited 握手结果 { kw:{actions,qualitys}, ... }
     private final java.util.List<Runnable> pendingAfterLoad = new java.util.ArrayList<>();
 
     private static final int STATE_NONE = 0, STATE_LOADING = 1, STATE_READY = 2, STATE_FAILED = 3;
 
     private final Map<String, ResolveCallback> pendingRequests = new HashMap<>(); // requestKey -> cb
-    private final Map<String, Call> httpCalls = new HashMap<>();                  // httpKey -> call
+    // OkHttp dispatcher 线程会并发 remove，必须线程安全容器
+    private final Map<String, Call> httpCalls = new java.util.concurrent.ConcurrentHashMap<>(); // httpKey -> call
     private int seq = 0;
     private int engineGen = 0;  // 引擎代次：握手超时定时器防串台
     private OkHttpClient http;
 
     private LxScriptRuntime(Context ctx) {
         this.appCtx = ctx;
+        this.debug = (ctx.getApplicationInfo().flags
+                & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        jsThread = new android.os.HandlerThread("LxJSEngine");
+        jsThread.start();
+        js = new Handler(jsThread.getLooper());
     }
 
     // ===== 对外 API（均须主线程）=====
@@ -106,12 +118,6 @@ public final class LxScriptRuntime {
      * 握手成功后把“可播平台”快照落盘（目录层据此决定露出哪些平台卡，不必等引擎常驻）。
      * 判定：该平台声明了至少一档音质即视为可播（actions 已由沙箱按 musicUrl/lyric/pic 交集过滤）。
      */
-    /** 本次下发解析的 source（下发时设置，回包/失败后清理）；同一首歌多档音质视为一个窗口，
-     *  最后一档结束后按最终结果记账 */
-    private String windowSource;
-    private int windowAttempts;   // 窗口内音质档数（降档会新开 __lxCall）
-    private String windowFirstRk; // 窗口首请求 rk（用于识别新窗口）
-
     private void saveSupportedSources() {
         if (capabilities == null || loadedScriptFile == null) return;
         java.util.List<String> ok = new java.util.ArrayList<>();
@@ -134,7 +140,7 @@ public final class LxScriptRuntime {
     public void resolveMusicUrl(String source, String songmid, String quality,
                                 String name, String singer, String albumName, String hash,
                                 long intervalSec, ResolveCallback cb) {
-        main.post(() -> {
+        js.post(() -> {
             LxScriptStore store = LxScriptStore.get(appCtx);
             String active = store.getActive();
             if (active == null) {
@@ -142,6 +148,11 @@ public final class LxScriptRuntime {
                 return;
             }
             Runnable doResolve = () -> {
+                if (state == STATE_FAILED) {
+                    // 脚本本身没起来（语法错/握手失败）：回真实原因，别误报成"不支持该音质"
+                    safeDone(cb, null, stateError != null ? stateError : "洛雪脚本加载失败");
+                    return;
+                }
                 if (!supports(source, quality)) {
                     // 脚本没声明该平台/音质：直接按失败降档处理
                     safeDone(cb, null, "当前脚本不支持 " + quality);
@@ -166,21 +177,13 @@ public final class LxScriptRuntime {
                     payload.put("info", info);
                 } catch (Exception ignored) {
                 }
-                Log.d(TAG, "下发解析: " + rk + " " + source + " " + songmid + " " + quality);
-                if (windowSource == null || !windowSource.equals(source) || windowFirstRk == null) {
-                    // 新歌/新平台：开新窗口
-                    windowSource = source;
-                    windowAttempts = 0;
-                    windowFirstRk = rk;
-                }
-                windowAttempts++;
+                if (debug) Log.d(TAG, "下发解析: " + rk + " " + source + " " + songmid + " " + quality);
                 callJs("__lxCall", rk, payload.toString());
                 final int gen = engineGen;
-                main.postDelayed(() -> {
+                js.postDelayed(() -> {
                     ResolveCallback c = pendingRequests.remove(rk);
                     if (c != null) {
                         Log.w(TAG, "解析超时: " + rk + " (gen=" + gen + ")");
-                        settleWindow(false);
                         safeDone(c, null, "脚本解析超时（" + quality + "），可尝试更换脚本");
                     }
                 }, REQUEST_TIMEOUT);
@@ -197,23 +200,23 @@ public final class LxScriptRuntime {
 
     /** 脚本切换/删除后调用：整箱重建，清空直链缓存 */
     public void reset() {
-        main.post(() -> {
+        js.post(() -> {
             destroyEngine();
             LxUrlCache.clear();
         });
     }
 
-    /** 空闲回收（防车机分屏/画中画下 WebView 长期占内存）；在途请求非零时顺延 */
+    /** 空闲回收（防车机分屏/画中画下沙箱长期占内存）；在途请求非零时顺延 */
     public void scheduleIdleDestroy() {
-        main.removeCallbacks(idleDestroy);
-        main.postDelayed(idleDestroy, IDLE_DESTROY_MS);
+        js.removeCallbacks(idleDestroy);
+        js.postDelayed(idleDestroy, IDLE_DESTROY_MS);
     }
 
     private final Runnable idleDestroy = new Runnable() {
         @Override
         public void run() {
             if (!pendingRequests.isEmpty() || !httpCalls.isEmpty()) {
-                main.postDelayed(this, 60_000); // 在途请求未清：顺延回收
+                js.postDelayed(this, 60_000); // 在途请求未清：顺延回收
                 return;
             }
             destroyEngine();
@@ -238,8 +241,11 @@ public final class LxScriptRuntime {
         }
         buildEngine(info, script);
         loadedScriptFile = scriptFile;
+        // buildEngine 内部的 destroyEngine 会把 state 复位成 NONE；失败已置 FAILED，其余补回 LOADING
+        // （否则握手超时守卫 state==LOADING 永不成立，脚本不调 inited 时会无限重建引擎）
+        if (state == STATE_NONE) state = STATE_LOADING;
         final int gen = ++engineGen;
-        main.postDelayed(() -> {
+        js.postDelayed(() -> {
             if (state == STATE_LOADING && gen == engineGen) {
                 state = STATE_FAILED;
                 stateError = "脚本握手超时（未调用 inited），可能不是 v2.0.0 协议脚本";
@@ -258,7 +264,7 @@ public final class LxScriptRuntime {
         LxQuickJs qjs = new LxQuickJs(new LxQuickJs.Listener() {
             @Override
             public void onPost(String action, String json) {
-                main.post(() -> onJsMessage(action, json));
+                js.post(() -> onJsMessage(action, json));
             }
 
             @Override
@@ -279,14 +285,6 @@ public final class LxScriptRuntime {
         }
         // 协议层 JS（与旧 WebView preload 同构：lx 对象/http 队列/request 分发）
         String err = qjs.eval(PROTOCOL_JS.replace("__SCRIPT_INFO__", infoJson));
-        // 诊断探针：协议层注入后自检 LS 通路（保持一段版本，验证后移除）
-        qjs.eval("globalThis.__probe = function(){ try{ __LxBridge.post('console', JSON.stringify({level:'log',text:'DIRECT-POST-OK'})); return 'posted'; }catch(e){ return 'throw:' + e; } };");
-        String perr = qjs.callGlobal("__probe", "null");
-        Log.i(TAG, "直连post探针: " + perr);
-        if (err == null) {
-            String peek = qjs.callGlobal("typeofCheck", "{}");
-            Log.i(TAG, "探针 callGlobal: " + peek);
-        }
         if (err != null) {
             Log.e(TAG, "协议层注入失败: " + err);
             qjs.destroy();
@@ -327,9 +325,10 @@ public final class LxScriptRuntime {
         capabilities = null;
         state = STATE_NONE;
         if (clearPending) pendingAfterLoad.clear();
+        // 撤卡记账在 MusicPlayerService（方案A）：此处只回结果，不算平台故障
         failAllPending("引擎已重建，请重试");
         cancelAllHttp();
-        main.removeCallbacks(idleDestroy);
+        js.removeCallbacks(idleDestroy);
     }
 
     private void flushPending() {
@@ -354,7 +353,7 @@ public final class LxScriptRuntime {
                 if ("error".equals(d.optString("level"))) {
                     Log.w(TAG, "[沙箱] " + line);
                 } else {
-                    Log.d(TAG, "[沙箱] " + line);
+                    if (debug) Log.d(TAG, "[沙箱] " + line);
                 }
                 break;
             }
@@ -380,27 +379,23 @@ public final class LxScriptRuntime {
             }
             case "response": {
                 String rk = d.optString("requestKey");
-                Log.d(TAG, "脚本回包: " + rk + " status=" + d.optBoolean("status") + " " + json);
                 ResolveCallback cb = pendingRequests.remove(rk);
                 if (cb == null) return; // 已超时清理
-                if (d.optBoolean("status")) {
-                    settleWindow(true);
-                }
-                if (d.optBoolean("status")) {
-                    String url = d.optJSONObject("result") != null
-                            && d.optJSONObject("result").optJSONObject("data") != null
-                            ? d.optJSONObject("result").optJSONObject("data").optString("url", null)
-                            : null;
-                    if (url == null || url.isEmpty()) {
-                        settleWindow(false);
-                        safeDone(cb, null, "脚本未返回有效直链");
-                    } else {
-                        settleWindow(true);
-                        safeDone(cb, url, null);
-                    }
-                } else {
-                    settleWindow(false);
+                boolean ok = d.optBoolean("status");
+                if (debug) Log.d(TAG, "脚本回包: " + rk + " status=" + ok
+                        + (ok ? "" : " err=" + d.optString("errorMessage", "")));
+                if (!ok) {
                     safeDone(cb, null, d.optString("errorMessage", "脚本解析失败"));
+                    break;
+                }
+                JSONObject result = d.optJSONObject("result");
+                JSONObject data = result == null ? null : result.optJSONObject("data");
+                String url = data == null ? "" : data.optString("url", "");
+                if (url.isEmpty()) {
+                    // 回了 status 但没给直链：按失败回，整曲记账由 Service 终点处理
+                    safeDone(cb, null, "脚本未返回有效直链");
+                } else {
+                    safeDone(cb, url, null);
                 }
                 break;
             }
@@ -495,7 +490,7 @@ public final class LxScriptRuntime {
                     final int timerId = a.optInt(0);
                     long ms = Math.max(0, Math.min(a.optLong(1, 0), 15 * 60_000)); // 单次上限15分钟
                     final int gen = engineGen;
-                    main.postDelayed(() -> {
+                    js.postDelayed(() -> {
                         if (gen != engineGen || engine == null) return; // 引擎已重建/销毁：过期定时器丢弃
                         callJs3("__lxTimerFire", String.valueOf(timerId), null, null);
                     }, ms);
@@ -514,34 +509,9 @@ public final class LxScriptRuntime {
     }
 
     /**
-     * 解析结果记账（方案：只看结果不看原因）。
-     * 成功（拿到直链）→ 清零并复活该平台；
-     * 失败（任何原因：域名死/接口下线/上游 5xx/超时/无直链）→ 记一次失败，
-     * 连续满阈值（同一窗口多档音质算一次）后撤卡，24h 过期重探。
+     * 撤卡记账已移至 MusicPlayerService（方案A：整曲全音质失败终点计一次）。
+     * 本类不再做平台健康度判定，只负责把结果回投调用方。
      */
-    private void settleWindow(boolean success) {
-        String src = windowSource;
-        if (src == null) return;
-        if (success) {
-            // 解析成功只终结窗口，不动计数：直链可能仍放不出来（幻音死链实锤），
-            // 播放级成功由 MusicPlayerService 起播时 notePlaybackSuccess 确认
-            windowSource = null;
-            windowFirstRk = null;
-            return;
-        }
-        windowAttempts--;
-        if (windowAttempts <= 0 || rkEqualsLastWindow()) {
-            // 窗口内最后一档也失败了：这首歌整体失败，计一次
-            LxScriptStore.get(appCtx).noteResolveFailure(src);
-            windowSource = null;
-            windowFirstRk = null;
-        }
-    }
-
-    private boolean rkEqualsLastWindow() {
-        return windowFirstRk != null && pendingRequests.isEmpty();
-    }
-
     private void safeDone(ResolveCallback cb, String url, String error) {
         if (cb != null) main.post(() -> cb.onResult(url, error));
     }
@@ -549,12 +519,6 @@ public final class LxScriptRuntime {
     private void failAllPending(String reason) {
         for (ResolveCallback cb : pendingRequests.values()) safeDone(cb, null, reason);
         pendingRequests.clear();
-        if (windowSource != null) {
-            // 脚本自毁/引擎重建：本窗口判定失败（撤卡计数 +1）
-            LxScriptStore.get(appCtx).noteResolveFailure(windowSource);
-            windowSource = null;
-            windowFirstRk = null;
-        }
     }
 
     private void cancelAllHttp() {
@@ -570,11 +534,11 @@ public final class LxScriptRuntime {
     // ===== 原生服务原语（JS 经 native 桥同步调用：HTTP 队列 + 加密原语）=====
 
     public void http(final String requestKey, final String url, final String optionsJson) {
-        main.post(() -> {
+        js.post(() -> {
             try {
                 JSONObject opt = new JSONObject(optionsJson == null ? "{}" : optionsJson);
                 String method = opt.optString("method", "get").toLowerCase();
-                Log.d(TAG, "脚本HTTP: " + method + " " + url);
+                if (debug) Log.d(TAG, "脚本HTTP: " + method + " " + url);
                 Request.Builder rb = new Request.Builder().url(url);
                 // headers 兼容两种格式：洛雪/needle 语义为对象 {k:v}；数组 [k,v,...] 也接受
                 if ("post".equals(method)) {
@@ -602,7 +566,7 @@ public final class LxScriptRuntime {
                     @Override
                     public void onResponse(Call call, Response response) {
                         httpCalls.remove(requestKey);
-                        Log.d(TAG, "脚本HTTP回: " + response.code() + " " + url);
+                        if (debug) Log.d(TAG, "脚本HTTP回: " + response.code() + " " + url);
                         try (ResponseBody body = response.body()) {
                              String text = body == null ? "" : body.string();
                             Map<String, String> respHeaders = new HashMap<>();
@@ -628,7 +592,7 @@ public final class LxScriptRuntime {
 
     private void httpBack(String requestKey, String error, int code, String body,
                           Map<String, String> headers, String finalUrl, String statusMessage) {
-        main.post(() -> {
+        js.post(() -> {
             if (engine == null) return;
             JSONObject resp = new JSONObject();
             try {
@@ -653,7 +617,7 @@ public final class LxScriptRuntime {
                     }
                     resp.put("headers", h);
                     resp.put("bytes", body == null ? 0 : body.getBytes(StandardCharsets.UTF_8).length); // needle 语义：响应字节数
-                    resp.put("raw", body == null ? "" : body); // 字符串近似（ndarray 语义的二进制缓冲，脚本极少读）
+                    // 不再附 raw：body 已完整回投，raw 等于再拷一份，大 JSON 会过桥两份
                 }
             } catch (Exception ignored) {
             }
@@ -681,7 +645,7 @@ public final class LxScriptRuntime {
     }
 
     public void httpCancel(String requestKey) {
-        main.post(() -> {
+        js.post(() -> {
             Call c = httpCalls.remove(requestKey);
             if (c != null) {
                 try {
@@ -717,13 +681,20 @@ public final class LxScriptRuntime {
             byte[] keyBytes = Base64.decode(pem, Base64.DEFAULT);
             java.security.PublicKey pub = KeyFactory.getInstance("RSA")
                     .generatePublic(new X509EncodedKeySpec(keyBytes));
-            // 洛雪语义：RSA_NO_PADDING（脚本侧用 128 字节前置零填充后传入）
+            // 洛雪语义：RSA_NO_PADDING，左侧零填充到密钥模数长度（原先写死 128 字节，2048 位公钥会错）
+            int size = pub instanceof java.security.interfaces.RSAPublicKey
+                    ? (((java.security.interfaces.RSAPublicKey) pub).getModulus().bitLength() + 7) / 8
+                    : 128;
             Cipher cipher = Cipher.getInstance("RSA/ECB/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, pub);
             byte[] in = decodeArg(dataArg);
-            if (in.length < 128) {
-                byte[] padded = new byte[128];
-                System.arraycopy(in, 0, padded, 128 - in.length, in.length);
+            if (in.length > size) {
+                Log.w(TAG, "rsaEncrypt 入参超长(" + in.length + ">" + size + ")");
+                return "";
+            }
+            if (in.length < size) {
+                byte[] padded = new byte[size];
+                System.arraycopy(in, 0, padded, size - in.length, in.length);
                 in = padded;
             }
             byte[] out = cipher.doFinal(in);
@@ -750,24 +721,42 @@ public final class LxScriptRuntime {
         try {
             byte[] key = decodeArg(keyArg);
             if (key == null || key.length < 8) return "";
-            String m = mode == null ? "" : mode.toLowerCase(); // 形如 aes-128-ecb
+            String m = mode == null ? "" : mode.toLowerCase(); // 形如 aes-128-ecb / aes-128-cfb
             String algorithm = "AES";
-            if (m.contains("-des-")) {
-                algorithm = "DES";
-            } else if (m.contains("des3") || m.contains("triple")) {
+            if (m.contains("des3") || m.contains("triple")) {
                 algorithm = "DESede";
+            } else if (m.contains("-des-") || m.startsWith("des-")) {
+                algorithm = "DES";
+            }
+            // 模式解析：原先只认 cbc，cfb/ctr/ofb 会被静默当成 ECB（结果错但无报错）
+            String cipherMode = null;
+            for (String c : new String[]{"ecb", "cbc", "cfb", "ofb", "ctr"}) {
+                if (m.endsWith("-" + c) || m.endsWith(c)) {
+                    cipherMode = c;
+                    break;
+                }
+            }
+            if (cipherMode == null) {
+                Log.w(TAG, "未知加密模式(" + mode + ")，按 ECB 处理");
+                cipherMode = "ecb";
             }
             SecretKeySpec keySpec = new SecretKeySpec(key, algorithm);
             Cipher cipher;
-            if (m.endsWith("cbc")) {
-                byte[] iv = decodeArg(ivArg);
-                if (iv == null) iv = new byte[8];
-                cipher = Cipher.getInstance(
-                        ("DESede".equals(algorithm) ? "DESede" : algorithm) + "/CBC/PKCS5Padding");
-                cipher.init(opMode, keySpec, new IvParameterSpec(iv));
-            } else {
+            if ("ecb".equals(cipherMode)) {
                 cipher = Cipher.getInstance(algorithm + "/ECB/PKCS5Padding");
                 cipher.init(opMode, keySpec);
+            } else {
+                byte[] iv = decodeArg(ivArg);
+                int ivLen = "AES".equals(algorithm) ? 16 : 8;
+                if (iv.length < ivLen) {
+                    byte[] pad = new byte[ivLen];
+                    System.arraycopy(iv, 0, pad, 0, iv.length);
+                    iv = pad;
+                }
+                // CFB/OFB/CTR 是流模式，Node 侧无填充，必须 NoPadding 才能对上密文
+                String padding = "cbc".equals(cipherMode) ? "/PKCS5Padding" : "/NoPadding";
+                cipher = Cipher.getInstance(algorithm + "/" + cipherMode.toUpperCase() + padding);
+                cipher.init(opMode, keySpec, new IvParameterSpec(iv));
             }
             if (opMode == Cipher.ENCRYPT_MODE) {
                 byte[] out = cipher.doFinal(decodeArg(dataArg));
@@ -796,20 +785,29 @@ public final class LxScriptRuntime {
     }
 
     private static byte[] zlibInflate(byte[] input) {
+        // Node zlib.inflate 处理 zlib 头（RFC1950）；deflate 用的也是带头的 Deflater，两端必须一致
+        byte[] z = inflate(input, false);
+        if (z != null) return z;
+        byte[] raw = inflate(input, true); // 兼容个别脚本传 raw deflate
+        return raw != null ? raw : new byte[0];
+    }
+
+    private static byte[] inflate(byte[] input, boolean nowrap) {
+        java.util.zip.Inflater inf = new java.util.zip.Inflater(nowrap);
         try {
-            java.util.zip.Inflater inf = new java.util.zip.Inflater(true); // raw deflate? 洛雪 zlib.inflate 处理 zlib 头
             inf.setInput(input);
             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[4096];
             while (!inf.finished()) {
                 int n = inf.inflate(buf);
-                if (n == 0 && inf.needsInput()) break;
+                if (n == 0 && (inf.needsInput() || inf.needsDictionary())) return null;
                 bos.write(buf, 0, n);
             }
-            inf.end();
             return bos.toByteArray();
         } catch (Exception e) {
-            return new byte[0];
+            return null;
+        } finally {
+            inf.end();
         }
     }
 
@@ -880,7 +878,8 @@ public final class LxScriptRuntime {
             "function b64toBytes(s){ var b=atob(s), a=new Uint8Array(b.length); for(var i=0;i<b.length;i++) a[i]=b.charCodeAt(i); return a; }\n" +
             "// QuickJS 无 atob/btoa：base64 走 buffer 桥（输入字节序列或字符串）\n" +
             "function atob(s){ var r = __LxBridge.call('b64decode', JSON.stringify(s)); try{ return r==null?'':String(r); }catch(e){ return ''; } }\n" +
-            "function btoa(s){ var a = new Uint8Array(s.length); for(var i=0;i<s.length;i++) a[i]=s.charCodeAt(i)&0xff; var r = __LxBridge.call('b64encode', JSON.stringify([a])); try{ return r==null?'':String(r); }catch(e){ return ''; } }\n" +
+            // 注意：JSON.stringify(typedArray) 得到 {"0":..} 对象而非数组，必须 Array.from 摊平
+            "function btoa(s){ var a = new Uint8Array(s.length); for(var i=0;i<s.length;i++) a[i]=s.charCodeAt(i)&0xff; var r = __LxBridge.call('b64encode', JSON.stringify(Array.from(a))); try{ return r==null?'':String(r); }catch(e){ return ''; } }\n" +
             "globalThis.atob = atob; globalThis.btoa = btoa;\n" +
             "function toJava(x){ if(x===null||x===undefined) return 'str:'; if(typeof x==='object'&&typeof x.length==='number') return 'b64:'+btoa(b64fromBytes(x)); return 'str:'+x; }\n" +
             "// Java -> JS：解析请求分发（参数用 \\u0001 拼接）\n" +
@@ -970,14 +969,20 @@ public final class LxScriptRuntime {
             "  }\n" +
             "};\n" +
             "globalThis.lx = lx;\n" +
-            "globalThis.typeofCheck = function(){ return typeof globalThis.lx + '/' + typeof __LxBridge; };\n" +
             "// navigator/document/location 最小垫（脚本探测宿主环境用；QuickJS 无 DOM）\n" +
             "globalThis.navigator = { userAgent:'Mozilla/5.0 (Linux; Android) JingxinMusic/1.1 lx-quickjs' };\n" +
             "globalThis.location = { href:'about:blank', protocol:'https:' };\n" +
-            "// 洛雪同款语义的最小近似：注册不立即执行（同步引擎无真定时器；超时兜底挂起，成功路径由 http 回调推进）\n" +
-            "globalThis.setTimeout = function(fn, ms){ return 0; };\n" +
-            "globalThis.setInterval = globalThis.setTimeout;\n" +
-            "globalThis.clearTimeout = function(){}; globalThis.clearInterval = function(){};\n" +
+            // 真定时器：timerStart 走 Java 桥，到点回投 __lxTimerFire（与 http 回包同机制）\n" +
+            "var timerSeq = 0; var timerCbs = {};\n" +
+            "function lxArmTimer(id){ try{ __LxBridge.call('timerStart', JSON.stringify([id, timerCbs[id].ms])); }catch(e){ delete timerCbs[id]; } }\n" +
+            "globalThis.__lxTimerFire = function(idStr){\n" +
+            "  var id = Number(idStr); var t = timerCbs[id]; if(!t) return;\n" +
+            "  try{ t.fn(); }catch(e){ jlog('error', ['timer cb 异常', (e&&e.message)||''+e]); }\n" +
+            "  if(t.interval && timerCbs[id] === t){ lxArmTimer(id); } else delete timerCbs[id];\n" +
+            "};\n" +
+            "globalThis.setTimeout = function(fn, ms){ if(typeof fn !== 'function') return 0; timerSeq++; timerCbs[timerSeq] = {fn:fn, ms:Math.max(0, Number(ms)||0)}; lxArmTimer(timerSeq); return timerSeq; };\n" +
+            "globalThis.setInterval = function(fn, ms){ if(typeof fn !== 'function') return 0; timerSeq++; timerCbs[timerSeq] = {fn:fn, ms:Math.max(4, Number(ms)||4), interval:true}; lxArmTimer(timerSeq); return timerSeq; };\n" +
+            "globalThis.clearTimeout = function(id){ delete timerCbs[id]; }; globalThis.clearInterval = globalThis.clearTimeout;\n" +
             "})();\n";
 
 }

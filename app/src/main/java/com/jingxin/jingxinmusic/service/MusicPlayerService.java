@@ -180,6 +180,9 @@ public class MusicPlayerService extends Service {
     // B站异步获取音频流URL期间设为true，阻止自动切歌避免竞态
     private volatile boolean biliFetching = false;
 
+    // 洛雪解析代次：每次发起解析自增，回调回来时代次/当前歌不符即丢弃（防旧解析抢新歌）
+    private int lxReqSeq = 0;
+
     // MediaSession PlaybackState 定时更新（其他应用依赖此获取实时播放进度）
     private Runnable playbackStateUpdater;
     private static final long PLAYBACK_STATE_UPDATE_INTERVAL = 1000; // 1秒更新一次
@@ -1318,18 +1321,32 @@ public class MusicPlayerService extends Service {
             if (rt.supports(source, q)) qualities.add(q);
         }
         if (qualities.isEmpty()) qualities.addAll(order); // 尚未握手：不预筛，交给运行时逐档降
-        resolveLxQuality(song, position, source, songmid, qualities, 0);
+        resolveLxQuality(song, position, source, songmid, qualities, 0, ++lxReqSeq);
+    }
+
+    /** 本次洛雪解析是否已过期（已切歌/已发起新解析） */
+    private boolean isLxRequestStale(int seq, Song song) {
+        if (seq != lxReqSeq) return true;
+        Song cur = getCurrentSong();
+        return cur == null || cur.filePath == null || song.filePath == null
+                || !cur.filePath.equals(song.filePath);
     }
 
     /** 逐音质递归：全部失败才判整曲失败（洛雪脚本失效时连跳 2 次即停，不耗满云盘的 MAX） */
     private void resolveLxQuality(final Song song, final int position, final String source,
                                   final String songmid, final java.util.List<String> qualities,
-                                  final int qi) {
+                                  final int qi, final int seq) {
+        // 入口只比代次（刚自增，必相等）：此时再用“当前歌”判定会误杀不在 playlist 里的歌曲
+        if (seq != lxReqSeq) return;
         if (qi >= qualities.size()) {
+            if (isLxRequestStale(seq, song)) return; // 已切歌：不能让旧歌的失败去跳新歌
             handler.post(() -> {
                 biliFetching = false;
                 consecutiveErrors++;
                 Log.w(TAG, "洛雪解析失败（全音质）: " + song.title + " source=" + source);
+                // 撤卡记账（方案A：整曲全音质失败记一次；成功由起播时 notePlaybackSuccess 清零）
+                com.jingxin.jingxinmusic.lx.LxScriptStore.get(MusicPlayerService.this)
+                        .noteResolveFailure(source);
                 Intent errIntent = new Intent(ACTION_PLAY_STATE_CHANGED);
                 errIntent.setPackage(getPackageName());
                 errIntent.putExtra("play_error", true);
@@ -1347,7 +1364,11 @@ public class MusicPlayerService extends Service {
         final String cacheKey = lxCacheKey(source, songmid, quality);
         String cached = com.jingxin.jingxinmusic.lx.LxUrlCache.get(cacheKey);
         if (cached != null) {
-            handler.post(() -> startCloudPlayback(song, cached, position, java.util.Collections.emptyMap()));
+            // 缓存命中不走解析回调，必须在这里把取流标记复位，否则本曲播完 STATE_ENDED 不自动下一首
+            handler.post(() -> {
+                biliFetching = false;
+                startCloudPlayback(song, cached, position, java.util.Collections.emptyMap());
+            });
             return;
         }
         com.jingxin.jingxinmusic.lx.LxScriptRuntime.getInstance(this).resolveMusicUrl(
@@ -1355,6 +1376,10 @@ public class MusicPlayerService extends Service {
                 song.title, song.artist, song.album, song.lxHash,
                 song.duration > 0 ? song.duration / 1000 : 0, // 洛雪口径：秒
                 (url, error) -> {
+                    if (isLxRequestStale(seq, song)) {
+                        Log.d(TAG, "洛雪回调过期（已切歌），丢弃: " + song.title);
+                        return;
+                    }
                     if (url != null) {
                         com.jingxin.jingxinmusic.lx.LxUrlCache.put(cacheKey, url);
                         com.jingxin.jingxinmusic.lx.LxScriptRuntime.getInstance(this).scheduleIdleDestroy();
@@ -1363,7 +1388,7 @@ public class MusicPlayerService extends Service {
                     } else {
                         Log.d(TAG, "洛雪降档: " + song.title + " " + quality + " → "
                                 + (qi + 1 < qualities.size() ? qualities.get(qi + 1) : "无") + " (" + error + ")");
-                        resolveLxQuality(song, position, source, songmid, qualities, qi + 1);
+                        resolveLxQuality(song, position, source, songmid, qualities, qi + 1, seq);
                     }
                 });
     }
