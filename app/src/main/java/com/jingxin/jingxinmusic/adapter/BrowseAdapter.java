@@ -536,9 +536,10 @@ public class BrowseAdapter extends RecyclerView.Adapter<BrowseAdapter.ViewHolder
                 }
             }
 
-            // 2.5 网络封面直链（洛雪榜单/电台同型）：http 直载，不走在线搜索等待
-            if (coverBitmap == null && item.song != null && item.song.coverUrl != null
-                    && item.song.coverUrl.startsWith("http")) {
+            // 2.5 网络封面直链（仅洛雪榜单：接口直接给在线封面，省一次搜索等待）
+            // B站/本地/网盘不走此分支，保持原有链：albumArt → 在线搜索（酷狗）取封面
+            if (coverBitmap == null && item.song != null && item.source == Song.SOURCE_LX
+                    && item.song.coverUrl != null && item.song.coverUrl.startsWith("http")) {
                 try {
                     Bitmap net = com.jingxin.jingxinmusic.util.HttpUtil.getBitmap(item.song.coverUrl);
                     if (net != null && !net.isRecycled()) {
