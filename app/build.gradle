@@ -29,6 +29,8 @@ android {
         targetSdk 36
         versionCode 1100
         versionName "1.1.0.0"
+        // 只保留中文资源变体：aapt2 是精确 locale 匹配，须显式列出 zh-r*（裸 "zh" 会误裁中文翻译）
+        resConfigs "zh-rCN", "zh-rHK", "zh-rTW"
         ndk {
             // 双 ABI：arm64（新设备）+ armv7（8.1 老车机）
             abiFilters 'arm64-v8a', 'armeabi-v7a'
@@ -50,6 +52,7 @@ android {
     buildTypes {
         release {
             minifyEnabled true
+            shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             signingConfig signingConfigs.release
         }
@@ -58,6 +61,7 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+        // 必须保留：API 21-23 上 Comparator.comparing/putIfAbsent/List.sort 等需 backport
         coreLibraryDesugaringEnabled true
     }
 }
