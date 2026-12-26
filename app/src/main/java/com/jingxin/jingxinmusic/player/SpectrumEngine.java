@@ -155,6 +155,12 @@ public final class SpectrumEngine {
     /** 释放（幂等）：断回调 → 延迟 native release（Android 8.1 立即 release 会 UAF） */
     public synchronized void release(String who) {
         if (who == null || !who.equals(owner)) return;
+        // 构造失败计数随释放清零（对齐全新进程）：只在真正重建时重置——
+        // RECORD_AUDIO 授权落地的 stop+start 是唯一需要重新尝试构造的时机，Android 13 的
+        // Visualizer 构造依赖授权状态（授权前必败 ×3、授权后可成）；若改为每 request 清零，
+        // 接力探测会循环重置计数永远陷入构造重试，NEED_MIC_PERMISSION 无法同步返回、授权弹窗永不出。
+        // 保留计数时：探测期 constructorFails>=3 → 直接走麦克风 → 同步返回 NEED_MIC 弹窗
+        constructorFails = 0;
         FrameSink oldSink = sink;
         teardownVisualizerLocked();
         stopMicThreadLocked();
@@ -324,7 +330,15 @@ public final class SpectrumEngine {
                             usingMic = false;
                         } else {
                             constructorFails++;
-                            if (constructorFails < MAX_CONSTRUCTOR_FAILS) {
+                            // 快路径：首次构造失败且录音权限未授予——大概率就是 8.1/13 上
+                            // AudioFlinger 直接拒建（本机实锤日志：未授权时必败 -3）。
+                            // 不再等满 3 次失败：立即同步返回 NEED_MIC 让调方弹授权窗，
+                            // 把首播弹窗从 7~11s 压到 <2s。已授权设备不受影响，仍走原重试。
+                            if (wantMicFallback && appContext != null && ContextCompat.checkSelfPermission(
+                                    appContext, android.Manifest.permission.RECORD_AUDIO)
+                                    != PackageManager.PERMISSION_GRANTED) {
+                                constructorFails = MAX_CONSTRUCTOR_FAILS;
+                            } else if (constructorFails < MAX_CONSTRUCTOR_FAILS) {
                                 // 后台重试下一轮构造（继续避开主线程）
                                 scheduleConstructorRetry(myGen);
                             }
@@ -464,7 +478,7 @@ public final class SpectrumEngine {
                         if (ar.getState() == AudioRecord.STATE_INITIALIZED) break;
                         ar.release(); ar = null;
                     } catch (Exception e) {
-                        if (ar != null) { try { ar.release(); } catch (Exception ignored) {} ar = null; }
+                        if (ar != null) { try { ar.release(); } catch (Throwable ignored) {} ar = null; }
                     }
                 }
                 if (ar == null) return;

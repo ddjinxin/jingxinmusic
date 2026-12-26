@@ -277,7 +277,7 @@ public class PlayerFragment extends BaseFloatFragment {
                 return;
             }
             if (MusicPlayerService.ACTION_SONG_CHANGED.equals(action)) {
-                // 切歌了，更新所有 UI
+                    // 切歌了，更新所有 UI
                 Song newSong = Song.fromIntent(intent);
                 position = intent.getIntExtra(MusicPlayerService.EXTRA_SONG_INDEX, 0);
                 stateHub.setSong(newSong); // 数据中枢同步（组件化第2步）
@@ -922,10 +922,19 @@ public class PlayerFragment extends BaseFloatFragment {
         if (!spectrumEnabled) {
             stopSpectrum();
         } else {
+            // RECORD_AUDIO 弹窗被首启悬浮窗设置页吞掉（发起时非 resumed，系统不给结果回调）：
+            // 回前台发现结果未落且仍未授权 → 补弹；被吞不占配额，用户真拒绝才停
+            if (spectrumPermOutstanding && androidx.core.content.ContextCompat
+                    .checkSelfPermission(requireContext(), Manifest.permission.RECORD_AUDIO)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                spectrumPermOutstanding = false; // 请求成功发起会重新置位；被吞则下次 onResume 再补
+                requestSpectrumMicPermission();
+            }
             if (bound && playerBinder != null && playerBinder.isPlaying()) {
                 startSpectrumWithPermission();
             }
         }
+        spectrumProbeRetries = 0; // 回前台重置接力计数，允许新一轮探测
     }
 
     @Override
@@ -1184,8 +1193,16 @@ public class PlayerFragment extends BaseFloatFragment {
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == 100) {
+            spectrumPermOutstanding = false; // 结果已落：不再补弹
+            uiHandler.removeCallbacks(spectrumPermPollRunnable);
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                // 授权落地：完整重启引擎（release+request），等价重启进程时引擎得到的重建机会。
+                // 直接 request 幂等跳过（同 owner 已在跑），mic 线程读到零数据的问题无法自愈
+                stopSpectrum();
                 startSpectrum();
+            } else {
+                // 用户明确拒绝：不再自动骚扰；重装/去系统设置手动开可恢复
+                spectrumPermDenied = true;
             }
         }
     }
@@ -2645,6 +2662,15 @@ public class PlayerFragment extends BaseFloatFragment {
     private static final int SPECTRUM_RESUME_MAX_RETRIES = 5;
     private static final long SPECTRUM_RESUME_RETRY_INTERVAL_MS = 200;
     private int spectrumResumeRetryCount = 0;
+    /** 用户已明确拒绝 RECORD_AUDIO：不再自动弹（去系统设置手动开启可恢复） */
+    private boolean spectrumPermDenied = false;
+    /** 已发起 RECORD_AUDIO 请求但结果未回调（弹窗可能被后台状态吞掉），onResume 据此补弹 */
+    private boolean spectrumPermOutstanding = false;
+    /**
+     * 补弹不占配额：弹窗被后台吞掉（outstanding 未清）不算拒绝，回前台继续补，
+     * 直至结果落地；只有用户真拒绝才置 spectrumPermDenied 永久停弹。
+     * 「被吞次数」与「拒绝」混计数曾是首启弹窗死因（配额静默耗尽后再不弹）。
+     */
     private final Runnable spectrumResumeRetryRunnable = new Runnable() {
         @Override
         public void run() {
@@ -2679,6 +2705,31 @@ public class PlayerFragment extends BaseFloatFragment {
         }
     };
 
+    /** 引擎 RETRYING 接力探测：B站等网络源起播时 session 未就绪/构造重试中，
+     * 引擎内部超时降级产生的 NEED_MIC_PERMISSION 没有其他接收者（内部重试返回值丢弃），
+     * 调用方须在引擎重试周期后（待 engine 构造重试结束）再探一次接住它发起授权弹窗。
+     * 配额只算"探测轮次"，不算即时触发：建页瞬间 onResume/onServiceConnected/页面恢复
+     * 会连发多次 start，若即时触发也扣配额（曾经就是这样），6 次突发在 90ms 内把 5 次配额
+     * 烧光 → engine 异步构造失败后无探测接力 → NEED_MIC 永不送达 → 首播不弹授权窗、频谱不出。
+     */
+    private static final int SPECTRUM_PROBE_MAX_RETRIES = 6;
+    private static final long SPECTRUM_PROBE_INTERVAL_MS = 1000;
+    private int spectrumProbeRetries = 0;
+    /** 当前 start 是否由探测轮次发起（决定是否消耗配额） */
+    private boolean spectrumProbeInFlight = false;
+    private final Runnable spectrumProbeRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!isAdded()) return;
+            spectrumProbeInFlight = true;
+            try {
+                startSpectrum();
+            } finally {
+                spectrumProbeInFlight = false;
+            }
+        }
+    };
+
     private void startSpectrum() {
         if (!isAdded()) return;
         SpectrumEngine.Result r = SpectrumEngine.getInstance().request(
@@ -2687,10 +2738,62 @@ public class PlayerFragment extends BaseFloatFragment {
                 engineSink, true);
         if (r == SpectrumEngine.Result.NEED_MIC_PERMISSION) {
             // AudioRecord 降级需要 RECORD_AUDIO（Visualizer 不需要），申请后授权回调重启
-            androidx.core.app.ActivityCompat.requestPermissions(requireActivity(),
-                    new String[]{Manifest.permission.RECORD_AUDIO}, 100);
+            requestSpectrumMicPermission();
+        } else if (r == SpectrumEngine.Result.RETRYING || r == SpectrumEngine.Result.FAILED) {
+            // 引擎重试中/伪失败（FAILED 常为 mic 线程异步初始化未就绪的同步返回）：
+            // 到下周期再探接住 NEED_MIC；RUNNING 到达即不续，探测轮次达上限自然停
+            if (!spectrumProbeInFlight) spectrumProbeRetries = 0; // 新触发：重置配额
+            if (spectrumProbeRetries < SPECTRUM_PROBE_MAX_RETRIES) {
+                spectrumProbeRetries++;
+                uiHandler.removeCallbacks(spectrumProbeRunnable);
+                uiHandler.postDelayed(spectrumProbeRunnable, SPECTRUM_PROBE_INTERVAL_MS);
+            }
         }
     }
+
+    /**
+     * 申请 RECORD_AUDIO（仅 Visualizer 构造失败降级麦克风时走到）。
+     * 首启竞态兜底：pm clear/首装后常被打进系统悬浮窗设置页，requestPermissions 发起时
+     * Activity 非 resumed，系统会吞掉弹窗且不给结果回调——用 outstanding 标记 +
+     * onResume 检查补弹（被吞不占配额），授权回调里幂等重启频谱。
+     */
+    private void requestSpectrumMicPermission() {
+        if (spectrumPermDenied) return;
+        // 弹窗在途就别再发：重复申请会被系统丢弃并刷 "Can reqeust only one set of permissions"
+        if (spectrumPermOutstanding) return;
+        spectrumPermOutstanding = true;
+        androidx.core.app.ActivityCompat.requestPermissions(requireActivity(),
+                new String[]{Manifest.permission.RECORD_AUDIO}, 100);
+        // 结果回调不可靠：API 33 上向 Activity 申请的权限结果只回 Activity 的
+        // onRequestPermissionsResult，不会分发给平台 Fragment（实测 5555 授权后 permResult
+        // 从未到达、频谱不重建，切歌才恢复）——改用轮询授权状态自愈，不依赖回调
+        spectrumPermPollCount = 0;
+        uiHandler.removeCallbacks(spectrumPermPollRunnable);
+        uiHandler.postDelayed(spectrumPermPollRunnable, SPECTRUM_PERM_POLL_MS);
+    }
+
+    /** 授权轮询：拿不到回调时也能在授权后重建频谱（Visualizer 构造依赖授权状态） */
+    private static final long SPECTRUM_PERM_POLL_MS = 1000;
+    private int spectrumPermPollCount = 0;
+    private final Runnable spectrumPermPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!isAdded()) return;
+            boolean granted = androidx.core.content.ContextCompat.checkSelfPermission(
+                    requireContext(), Manifest.permission.RECORD_AUDIO)
+                    == PackageManager.PERMISSION_GRANTED;
+            if (granted) {
+                spectrumPermOutstanding = false;
+                spectrumPermPollCount = 0;
+                // 停→起：让引擎重新尝试 Visualizer 构造（13/8.1 构造都依赖该授权状态）
+                stopSpectrum();
+                startSpectrum();
+                return;
+            }
+            if (spectrumPermDenied || ++spectrumPermPollCount >= 120) return;
+            uiHandler.postDelayed(this, SPECTRUM_PERM_POLL_MS);
+        }
+    };
 
     private void stopSpectrum() {
         SpectrumEngine.getInstance().release(SpectrumEngine.OWNER_PLAYER);
@@ -2705,6 +2808,8 @@ public class PlayerFragment extends BaseFloatFragment {
         }
         stopSpectrum();
         stopControlsHideTimer();
+        spectrumPermOutstanding = false;
+        uiHandler.removeCallbacks(spectrumPermPollRunnable);
         uiHandler.removeCallbacks(progressRunnable);
         uiHandler.removeCallbacks(spectrumResumeRetryRunnable);
         try {
