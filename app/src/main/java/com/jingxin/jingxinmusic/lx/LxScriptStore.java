@@ -28,12 +28,14 @@ public final class LxScriptStore {
     private static final long MAX_SCRIPT_BYTES = 5 * 1024 * 1024;
     /**
      * 脚本协议特征（原来只查含 "lx"，任意 JS 都能入库）。
-     * 两条等价出现方式之一即认：显式 lx.on(/lx.send(，或解构导入 globalThis.lx（杰翔 2.4.x 写法，无 lx.on 字样）。
+     * 三种等价出现方式之一即认：显式 lx.on(/lx.send(；解构导入 globalThis.lx
+     * （杰翔 2.4.x，无 lx.on 字样）；混淆脚本方括号取值 globalThis['lx']（长青 SVIP 实测）。
      */
     private static final java.util.regex.Pattern LOOKS_LX =
             java.util.regex.Pattern.compile(
-                    "lx\\s*\\.\\s*(on|send)\\s*\\("     // 显式调用
-                            + "|globalThis\\s*\\.\\s*lx" // 解构导入：const {...} = globalThis.lx
+                    "lx\\s*\\.\\s*(on|send)\\s*\\("                       // 显式调用
+                            + "|globalThis\\s*\\.\\s*lx"                 // 解构导入：const {...} = globalThis.lx
+                            + "|globalThis\\s*\\[\\s*['\"]lx['\"]\\s*\\]" // 混淆脚本方括号取值：globalThis['lx']
             );
 
     /** 列表元信息缓存：key=文件名；脚本大库时避免每次刷新都整份解压（mtime+size 变了才重读） */
