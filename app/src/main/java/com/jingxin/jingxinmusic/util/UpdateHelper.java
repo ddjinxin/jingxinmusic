@@ -52,6 +52,10 @@ public class UpdateHelper {
     private static final String GITHUB_API_URL =
             "https://api.github.com/repos/" + REPO_OWNER + "/" + REPO_NAME + "/releases/latest";
 
+    // 官网更新源（自有服务器，输出与 Gitee API 同格式的发行版信息）
+    private static final String OFFICIAL_JSON_URL = "https://jingxinmusic.cn/d/latest.json";
+    private static final String OFFICIAL_DL_URL   = "https://jingxinmusic.cn/d/latest";
+
     // Gitee 仓库（国内优先，访问速度快）
     private static final String GITEE_OWNER = "dandingjx";
     private static final String GITEE_NAME  = "jingxin-music";
@@ -207,10 +211,17 @@ public class UpdateHelper {
         }
     }
 
-    /** 检查更新：Gitee API → Gitee 网页 → GitHub 三级回退 */
+    /** 检查更新：官网 API → Gitee API → Gitee 网页 → GitHub 四级回退 */
     private ReleaseInfo fetchLatestRelease() {
+        // 0. 官网（自有服务器，国内快且下载量可统计）
+        ReleaseInfo info = fetchOfficial();
+        if (info != null) {
+            Log.i(TAG, "从官网获取版本信息成功: " + info.tagName);
+            return info;
+        }
+        Log.w(TAG, "官网获取失败，回退 Gitee");
         // 1. 先试 Gitee API（国内快）
-        ReleaseInfo info = fetchFromApi(GITEE_API_URL, true);
+        info = fetchFromApi(GITEE_API_URL, true);
         if (info != null) {
             Log.i(TAG, "从 Gitee API 获取版本信息成功");
             return info;
@@ -228,6 +239,35 @@ public class UpdateHelper {
             Log.i(TAG, "从 GitHub 获取版本信息成功");
         }
         return info;
+    }
+
+    /** 官方更新源：GET latest.json，与 Gitee API 图构一致，复用同一套解析 */
+    private ReleaseInfo fetchOfficial() {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(OFFICIAL_JSON_URL);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("User-Agent", "TclawPlay-Updater");
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(10000);
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                Log.w(TAG, "官网 API 响应码: " + code);
+                return null;
+            }
+            ReleaseInfo info = parseReleaseJson(readStream(conn.getInputStream()));
+            if (info != null) {
+                /* 官方源统一走统计直链，不依赖 assets 字段 */
+                info.downloadUrl = OFFICIAL_DL_URL;
+            }
+            return info;
+        } catch (Exception e) {
+            Log.e(TAG, "fetchOfficial 失败: " + e.getMessage());
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     /**
@@ -408,6 +448,26 @@ public class UpdateHelper {
         if (dir != null && !dir.exists() && !dir.mkdirs()) {
             Log.e(TAG, "创建下载目录失败: " + dir.getAbsolutePath());
             return false;
+        }
+
+        // 官网直链：自有服务器，直接下载（计入官网下载统计）；失败回退 Gitee / GitHub
+        if (downloadUrl.contains("jingxinmusic.cn")) {
+            Log.i(TAG, "从官网直链下载: " + downloadUrl);
+            if (tryDownload(downloadUrl, getUpdateFile().getAbsolutePath(), 30000)) {
+                Log.i(TAG, "官网下载成功");
+                return true;
+            }
+            Log.w(TAG, "官网下载失败，回退 Gitee");
+            ReleaseInfo gitee = fetchFromApi(GITEE_API_URL, true);
+            if (gitee != null && gitee.downloadUrl != null
+                    && tryDownload(gitee.downloadUrl, getUpdateFile().getAbsolutePath(), 30000)) {
+                Log.i(TAG, "Gitee 回退下载成功");
+                return true;
+            }
+            Log.w(TAG, "Gitee 回退失败，改走 GitHub 镜像");
+            ReleaseInfo gh = fetchFromApi(GITHUB_API_URL, false);
+            return gh != null && gh.downloadUrl != null
+                    && downloadFromGithubMirrors(gh.downloadUrl);
         }
 
         // Gitee 直链：国内访问快，直接下载
