@@ -151,14 +151,6 @@ public class ControlBar extends LinearLayout {
                 sp.height = layoutPlay;
                 setLayoutParams(sp);
             }
-            int[] a = new int[2]; getLocationOnScreen(a);
-            int[] b = new int[2]; btnPlayPauseGlass.getLocationOnScreen(b);
-            android.util.Log.d("GeoBar", "screenH=" + getRootView().getHeight()
-                    + " barTop=" + a[1] + " barH=" + getHeight() + " barBottom=" + (a[1] + getHeight())
-                    + " playTop=" + btnPlayPause.getTop() + " playH=" + btnPlayPause.getHeight()
-                    + " glassTop=" + b[1] + " glassH=" + btnPlayPauseGlass.getHeight()
-                    + " glassBottom=" + (b[1] + btnPlayPauseGlass.getHeight())
-                    + " rootBottomInset=" + 0);
         });
     }
 

@@ -163,7 +163,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="3.5dp"
-                android:text="云盘"
+                android:text="云端"
                 android:textSize="14sp"
                 android:textStyle="bold"
                 android:singleLine="true" />
