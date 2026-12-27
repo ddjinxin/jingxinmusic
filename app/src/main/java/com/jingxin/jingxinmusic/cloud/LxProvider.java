@@ -334,7 +334,7 @@ public class LxProvider implements CloudProvider {
 
     @Override
     public String rootLabel() {
-        return "网友插件";
+        return "个人插件";
     }
 
     @Override

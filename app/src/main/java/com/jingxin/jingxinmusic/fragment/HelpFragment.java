@@ -2,10 +2,16 @@ package com.jingxin.jingxinmusic.fragment;
 
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.PorterDuff;
+import android.net.Uri;
 import android.os.Bundle;
 import android.text.Spannable;
 import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.TextPaint;
+import android.text.method.LinkMovementMethod;
+import android.text.style.ClickableSpan;
 import android.text.style.StyleSpan;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -113,13 +119,37 @@ public class HelpFragment extends BaseFloatFragment {
         tvTitle = view.findViewById(R.id.tv_title);
         dividerTop = view.findViewById(R.id.divider_top);
         tvVersion = view.findViewById(R.id.tv_version);
+        tvVersion.setMovementMethod(LinkMovementMethod.getInstance());
         btnBack = view.findViewById(R.id.btn_back);
         try {
             String v = requireContext().getPackageManager().getPackageInfo(requireContext().getPackageName(), 0).versionName;
-            tvVersion.setText("静心音乐 v" + v);
+            tvVersion.setText(versionWithOfficial(v));
         } catch (Exception e) {
-            tvVersion.setText("静心音乐");
+            tvVersion.setText(versionWithOfficial(null));
         }
+    }
+
+    /** 底部版本号：右侧同行附官网链接（可点击，主题色继承 TextView） */
+    private CharSequence versionWithOfficial(String versionName) {
+        String text = "静心音乐" + (versionName == null ? "" : " v" + versionName);
+        String link = "  官网 jingxinmusic.cn";
+        SpannableStringBuilder sb = new SpannableStringBuilder(text + link);
+        sb.setSpan(new ClickableSpan() {
+            @Override
+            public void onClick(View widget) {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://jingxinmusic.cn")));
+                } catch (Exception e) {
+                    Toast.makeText(requireContext(), "jingxinmusic.cn", Toast.LENGTH_SHORT).show();
+                }
+            }
+
+            @Override
+            public void updateDrawState(TextPaint ds) {
+                ds.setUnderlineText(true);
+            }
+        }, text.length(), sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return sb;
     }
 
     private void applyTheme() {

@@ -39,12 +39,12 @@ public class NetSourceStore {
         return instance;
     }
 
-    /** 旧版本洛雪源显示名「洛雪音源」→「网友插件」：进程内一次性迁移，源卡/路径栏全路径生效 */
+    /** 旧版本洛雪源显示名「洛雪音源」/「网友插件」→「个人插件」：进程内一次性迁移，源卡/路径栏全路径生效 */
     private void renameLxIfNeeded() {
         try {
             for (NetSource s : list()) {
-                if (s.isLx() && !"网友插件".equals(s.name)) {
-                    s.name = "网友插件";
+                if (s.isLx() && !"个人插件".equals(s.name)) {
+                    s.name = "个人插件";
                     upsert(s);
                     return;
                 }
@@ -186,7 +186,7 @@ public class NetSourceStore {
         }
         NetSource s = new NetSource();
         s.id = "lx";
-        s.name = "网友插件";
+        s.name = "个人插件";
         s.type = NetSource.TYPE_LX;
         s.enabled = true;
         upsert(s);

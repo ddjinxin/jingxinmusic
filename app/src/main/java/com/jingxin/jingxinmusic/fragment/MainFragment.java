@@ -1351,7 +1351,7 @@ public class MainFragment extends BaseFloatFragment {
         android.widget.LinearLayout list = new android.widget.LinearLayout(ctx);
         list.setOrientation(android.widget.LinearLayout.VERTICAL);
         String[] labels = {"WebDAV · 群晖/坚果云/AList", "天翼云盘 · 扫码登录",
-                "阿里云盘 · 扫码登录", "百度网盘 · 扫码登录", "网友插件 · 脚本插件 + 多平台榜单"};
+                "阿里云盘 · 扫码登录", "百度网盘 · 扫码登录", "个人插件 · 导入脚本"};
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
             list.addView(com.jingxin.jingxinmusic.ui.PlaylistPopupUI.item(ctx, labels[i], sf, night,
@@ -1457,9 +1457,9 @@ public class MainFragment extends BaseFloatFragment {
             String pending = buildCloudPathLabel(url);
             if (pending != null) tvBrowsePath.setText(pending);
         }
-        // 洛雪：根=「/ 网友插件 / 插件名」，平台再加一级，榜单/歌单再加一级；插件名随当前启用脚本
+        // 洛雪：根=「/ 个人插件 / 插件名」，平台再加一级，榜单/歌单再加一级；插件名随当前启用脚本
         if (isLx) {
-            String label = "/ " + (activeNetSource != null ? activeNetSource.name : "网友插件");
+            String label = "/ " + (activeNetSource != null ? activeNetSource.name : "个人插件");
             LxScriptStore.ScriptInfo lxActive = LxScriptStore.get(requireContext()).activeInfo();
             if (lxActive != null) label += " / " + lxActive.name;
             if (url != null && url.startsWith(LxProvider.PLATFORM_PREFIX)) {
