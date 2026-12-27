@@ -149,12 +149,31 @@ public class RadioUniverseView extends View {
 
     private final Choreographer.FrameCallback frameCallback = new Choreographer.FrameCallback() {
         @Override public void doFrame(long frameTimeNanos) {
-            if (isShown()) {
-                invalidate();
+            if (!isShown()) return; // 不可见：彻底停帧（回到可见时由 onWindowVisibilityChanged 重启）
+            invalidate();
+            // 静止态（暂停且渐隐结束、无切台动画）不再常驻满帧重绘：车机电台页省电/降温
+            if (needsContinuousDraw()) {
                 Choreographer.getInstance().postFrameCallback(this);
             }
         }
     };
+
+    /** 当前是否真的需要持续逐帧重绘（电波/浮粒/转场动画需要；暂停静止态不需要） */
+    private boolean needsContinuousDraw() {
+        if (playing) return true;            // 播放中：电波推进/浮粒/封面旋转
+        if (waveAlpha > 0.02f) return true;  // 暂停渐隐过程
+        if (swap != null) return true;       // 切台动画进行中
+        return false;
+    }
+
+    /** 帧循环重启点：状态从「静止」切回「需要动画」时调用 */
+    private void ensureFrameLoop() {
+        if (!isShown()) return;
+        Choreographer.getInstance().removeFrameCallback(frameCallback);
+        if (needsContinuousDraw()) {
+            Choreographer.getInstance().postFrameCallback(frameCallback);
+        }
+    }
 
     public RadioUniverseView(Context context) { this(context, null); }
 
@@ -187,7 +206,11 @@ public class RadioUniverseView extends View {
     public void setOnLongPressListener(OnLongPressListener l) { this.longPressListener = l; }
 
     public void setPlaying(boolean isPlaying) {
-        if (playing != isPlaying) { playing = isPlaying; invalidate(); }
+        if (playing != isPlaying) {
+            playing = isPlaying;
+            invalidate();
+            ensureFrameLoop(); // 从暂停静止态切回播放：重启帧循环（渐隐结束自动停）
+        }
     }
 
     /** 是否有封面（页面据此决定电波取色是否可用；无封面恒白） */
@@ -433,7 +456,8 @@ public class RadioUniverseView extends View {
         if (swap != null) drawSwap(canvas, now);
         else drawTitle(canvas, now);
 
-        postInvalidateOnAnimation();
+        // 静止态（暂停且渐隐结束、无转场）不再自续失效，彻底停帧省电
+        if (needsContinuousDraw()) postInvalidateOnAnimation();
     }
 
 /** 波纹弧采样分段数（弧向正弦采样；足够密保证曲线平滑） */
@@ -867,6 +891,7 @@ public class RadioUniverseView extends View {
         hideFloaterOf(target.queueIndex);
         // 其余散开群保留漂浮（直到再次单击空白才收回）
         invalidate();
+        ensureFrameLoop(); // 静止态下点击切台：重启帧循环驱动转场
     }
 
     private Integer hitFloater(float x, float y) {
@@ -908,6 +933,13 @@ public class RadioUniverseView extends View {
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         Choreographer.getInstance().postFrameCallback(frameCallback);
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        // 回到可见时若处于动画态则重启帧循环（后台/切页时已彻底停帧）
+        if (visibility == VISIBLE) ensureFrameLoop();
     }
 
     @Override

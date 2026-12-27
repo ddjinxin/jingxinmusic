@@ -18,6 +18,7 @@ import com.jingxin.jingxinmusic.util.KrcParser;
 import com.jingxin.jingxinmusic.util.ThemeColors;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 
 /**
@@ -122,6 +123,7 @@ public class LyricView extends View {
         this.textSizeKaraoke = currentSize * 1.25f;
         this.lineSpacing = spacing;
         paintHint.setTextSize(textSizeCurrent);
+        invalidateLayoutCaches(); // 字号变了：缓存布局按字号键失效，主动清空防驻留
         invalidate();
     }
     /** 清除 Scene 字号控制，恢复内部计算 */
@@ -166,8 +168,10 @@ public class LyricView extends View {
 
     /** 页面告知当前方向（歌词区是扁宽条，自身宽高比不可靠，必须由页面给） */
     public void setLandscapeMode(boolean landscape) {
+        if (this.landscapeFlag == landscape && this.landscapeKnown) return;
         this.landscapeFlag = landscape;
         this.landscapeKnown = true;
+        invalidateLayoutCaches(); // 方向变了→字号档位系数变了→缓存按新字号键自动分流，顺带清空防驻留
     }
     
     
@@ -224,6 +228,7 @@ public class LyricView extends View {
             this.lines.clear();
         }
         currentLineIndex = -1;
+        invalidateLayoutCaches(); // 歌曲换了：行文本整体失效
         invalidate();
     }
     
@@ -232,6 +237,7 @@ public class LyricView extends View {
         lines.clear();
         currentLineIndex = -1;
         currentPosition = 0;
+        invalidateLayoutCaches();
         invalidate();
     }
 
@@ -375,6 +381,7 @@ public class LyricView extends View {
         textAreaWidth = viewWidth - 2 * textPadding;
         if (textAreaWidth < 100) textAreaWidth = viewWidth; // 安全下限
         updateTextSize();
+        invalidateLayoutCaches(); // 区域宽度变了：折行布局整体失效
         // 字号已重算但 updateTextSize 内部不触发重绘，必须显式 invalidate
         // 否则新字号要等下一次 updatePosition()（每秒一次）才刷新到屏幕
         invalidate();
@@ -420,33 +427,53 @@ public class LyricView extends View {
         }
         
         paintHint.setTextSize(textSizeCurrent);
+        // 字号/行距变了：缓存布局按字号键自动分流新条目，这里清空回收旧条目
+        if (!simpleLayoutCache.isEmpty()) invalidateLayoutCaches();
     }
 
     // ===== StaticLayout 构建 =====
     
-    /**
-     * 获取歌词文本折行后的实际高度
-     */
-    private float getWrappedHeight(String text, float textSize) {
-        if (text == null || text.isEmpty() || textAreaWidth <= 0) {
-            return textSize * 1.3f;
-        }
-        TextPaint p = new TextPaint();
-        p.setTextSize(textSize);
-        p.setAntiAlias(true);
-        float spacingAdd = textSize * WRAP_SPACING_ADD_RATIO;
-        StaticLayout layout = new StaticLayout(text, p, textAreaWidth,
-                Layout.Alignment.ALIGN_CENTER, 1.0f, spacingAdd, false);
-        return layout.getHeight();
+    // ===== StaticLayout 缓存（性能关键）=====
+    // 旧实现每 200ms 进度 tick 全量重建全部可见行的 StaticLayout（getWrappedHeight 还会
+    // 为测高再排一次版；FULL 模式对当前行之前所有行逐行排版，长歌每秒数十次完整排版）。
+    // 现策略：非当前行按「行号+字号」缓存布局，绘制期只换画笔颜色（布局与颜色无关）；
+    // 行高一律从缓存布局 getHeight() 取。当前行逐字颜色随进度变，仍按 tick 重建（单行成本可接受）。
+    private final HashMap<Long, StaticLayout> simpleLayoutCache = new HashMap<>();
+    // 当前行复用画笔；非当前行画笔随缓存布局各自持有
+    private final TextPaint currentPaint = new TextPaint();
+
+    /** 缓存键：字号位标记 + 行号（同曲同字号同宽下布局不变） */
+    private long layoutCacheKey(int lineIndex, float textSize) {
+        return ((long) Float.floatToIntBits(textSize) << 20) | lineIndex;
     }
-    
+
+    private void invalidateLayoutCaches() {
+        simpleLayoutCache.clear();
+    }
+
     /**
-     * 构建当前行的 StaticLayout（带逐字颜色渐变）
+     * 取非当前行布局（带缓存）：首次构建，命中后仅更新画笔颜色（透明度随距当前行远近变化）。
+     * 传 index 是缓存键，传 line 是文本内容（lines 列表重建后整体失效，见 invalidateLayoutCaches）。
+     */
+    private StaticLayout simpleLayoutFor(int index, KrcParser.LyricLine line, float textSize, int color) {
+        long key = layoutCacheKey(index, textSize);
+        StaticLayout cached = simpleLayoutCache.get(key);
+        if (cached != null) {
+            cached.getPaint().setColor(color);
+            return cached;
+        }
+        StaticLayout layout = buildSimpleLayout(line, textSize, color);
+        simpleLayoutCache.put(key, layout);
+        return layout;
+    }
+
+    /**
+     * 构建当前行的 StaticLayout（带逐字颜色渐变；随进度重建，画笔复用不再每次 new）
      * @param unplayedColor 未播放文字的颜色
      * 注意：白天模式下当前行未播放字应该比普通行更深，避免在深色背景上不可见
      */
     private StaticLayout buildCurrentLineLayout(KrcParser.LyricLine line, float textSize, int unplayedColor) {
-        TextPaint paint = new TextPaint();
+        TextPaint paint = currentPaint;
         paint.setTextSize(textSize);
         paint.setAntiAlias(true);
         paint.setFakeBoldText(true);
@@ -495,7 +522,7 @@ public class LyricView extends View {
     }
     
     /**
-     * 构建非当前行的 StaticLayout（单色）
+     * 构建非当前行的 StaticLayout（单色；调用方应走 simpleLayoutFor 的缓存版本）
      */
     private StaticLayout buildSimpleLayout(KrcParser.LyricLine line, float textSize, int color) {
         TextPaint paint = new TextPaint();
@@ -582,15 +609,14 @@ public class LyricView extends View {
         if (currentLineIndex < 0 || currentLineIndex >= lines.size()) {
             // 还没有当前行，显示前两行
             if (!lines.isEmpty()) {
-                float firstH = getWrappedHeight(lines.get(0).text, textSizeCurrent);
                 StaticLayout firstLayout = buildCurrentLineLayout(lines.get(0), textSizeCurrent, textColorNormal);
+                float firstH = firstLayout.getHeight();
                 
                 float secondH = 0;
                 StaticLayout secondLayout = null;
                 if (showNextLine && lines.size() > 1) {
-                    secondLayout = buildSimpleLayout(
-                            lines.get(1), textSizeNormal, ColorUtil.adjustAlpha(getFadedTextColor(), 0.6f));
-                    secondH = getWrappedHeight(lines.get(1).text, textSizeNormal);
+                    secondLayout = simpleLayoutFor(1, lines.get(1), textSizeNormal, ColorUtil.adjustAlpha(getFadedTextColor(), 0.6f));
+                    secondH = secondLayout.getHeight();
                 }
                 
                 float totalH = firstH + (secondH > 0 ? lineSpacing + secondH : 0);
@@ -603,19 +629,26 @@ public class LyricView extends View {
             return;
         }
         
-        // 当前行高度
-        float currentH = getWrappedHeight(lines.get(currentLineIndex).text, textSizeCurrent);
+        // 当前行布局（逐字颜色），高度从布局取
+        StaticLayout currentLayout = buildCurrentLineLayout(lines.get(currentLineIndex), textSizeCurrent, textColorNormal);
+        float currentH = currentLayout.getHeight();
         
         // 计算所有可见行的总高度，确定当前行起始Y
         float totalContentH;
         float prevH = 0;
         float nextH = 0;
+        StaticLayout prevLayout = null;
+        StaticLayout nextLayout = null;
         
         if (showPrevLine && currentLineIndex > 0) {
-            prevH = getWrappedHeight(lines.get(currentLineIndex - 1).text, textSizeNormal);
+            prevLayout = simpleLayoutFor(currentLineIndex - 1, lines.get(currentLineIndex - 1),
+                    textSizeNormal, ColorUtil.adjustAlpha(getFadedTextColor(), 0.6f));
+            prevH = prevLayout.getHeight();
         }
         if (showNextLine && currentLineIndex + 1 < lines.size()) {
-            nextH = getWrappedHeight(lines.get(currentLineIndex + 1).text, textSizeNormal);
+            nextLayout = simpleLayoutFor(currentLineIndex + 1, lines.get(currentLineIndex + 1),
+                    textSizeNormal, ColorUtil.adjustAlpha(getFadedTextColor(), 0.6f));
+            nextH = nextLayout.getHeight();
         }
         
         // 总内容高度
@@ -640,10 +673,8 @@ public class LyricView extends View {
             contentStartY = prevH > 0 ? currentTop - lineSpacing - prevH : currentTop;
         }
         
-        // 上一行（仅 showPrevLine=true 时显示）
-        if (showPrevLine && currentLineIndex > 0) {
-            KrcParser.LyricLine prevLine = lines.get(currentLineIndex - 1);
-            StaticLayout prevLayout = buildSimpleLayout(prevLine, textSizeNormal, ColorUtil.adjustAlpha(getFadedTextColor(), 0.6f));
+        // 上一行（仅 showPrevLine=true 时显示，缓存布局）
+        if (prevLayout != null) {
             drawLayoutAt(canvas, prevLayout, contentStartY);
         }
         
@@ -657,14 +688,11 @@ public class LyricView extends View {
         float currentBottom = currentTop + currentH;
         
         // 当前行（逐字颜色）
-        StaticLayout currentLayout = buildCurrentLineLayout(lines.get(currentLineIndex), textSizeCurrent, textColorNormal);
         drawLayoutAt(canvas, currentLayout, currentTop);
         
         // 下一行
-        if (showNextLine && currentLineIndex + 1 < lines.size()) {
-            KrcParser.LyricLine nextLine = lines.get(currentLineIndex + 1);
+        if (nextLayout != null) {
             float nextTop = currentBottom + lineSpacing;
-            StaticLayout nextLayout = buildSimpleLayout(nextLine, textSizeNormal, ColorUtil.adjustAlpha(getFadedTextColor(), 0.6f));
             drawLayoutAt(canvas, nextLayout, nextTop);
         }
     }
@@ -678,56 +706,56 @@ public class LyricView extends View {
         if (currentLineIndex < 0 || currentLineIndex >= lines.size()) {
             float centerY = viewHeight / 2f;
             // 第一行用当前行样式（黄色高亮）
-            float firstH = getWrappedHeight(lines.get(0).text, textSizeCurrent);
             StaticLayout firstLayout = buildCurrentLineLayout(lines.get(0), textSizeCurrent, textColorNormal);
+            float firstH = firstLayout.getHeight();
             float y = centerY - firstH / 2;
             drawLayoutAt(canvas, firstLayout, y);
             y += firstH + lineSpacing;
-            // 后续行用普通样式
+            // 后续行用普通样式（缓存布局）
             for (int i = 1; i < Math.min(5, lines.size()); i++) {
-                float h = getWrappedHeight(lines.get(i).text, textSizeNormal);
                 float alpha = 1.0f - i * 0.2f;
-                StaticLayout layout = buildSimpleLayout(lines.get(i), textSizeNormal,
+                StaticLayout layout = simpleLayoutFor(i, lines.get(i), textSizeNormal,
                         ColorUtil.adjustAlpha(getFadedTextColor(), alpha));
                 drawLayoutAt(canvas, layout, y);
-                y += h + lineSpacing;
+                y += layout.getHeight() + lineSpacing;
             }
             return;
         }
         
-        float currentH = getWrappedHeight(lines.get(currentLineIndex).text, textSizeCurrent);
         float centerY = viewHeight / 2f;
+        StaticLayout currentLayout = buildCurrentLineLayout(lines.get(currentLineIndex), textSizeCurrent, textColorNormal);
+        float currentH = currentLayout.getHeight();
         float currentTop = centerY - currentH / 2;
         float currentBottom = centerY + currentH / 2;
         
-        // 上2行（从紧贴当前行上方往上排列）
+        // 上2行（从紧贴当前行上方往上排列；缓存布局）
         float y = currentTop - lineSpacing;
         for (int offset = -1; offset >= -2; offset--) {
             int idx = currentLineIndex + offset;
             if (idx < 0) break;
             KrcParser.LyricLine line = lines.get(idx);
-            float h = getWrappedHeight(line.text, textSizeNormal);
-            y -= h; // y 指向该行顶部
             float alpha = 1.0f - Math.abs(offset) * 0.2f; // 0.8, 0.6
-            StaticLayout layout = buildSimpleLayout(line, textSizeNormal, ColorUtil.adjustAlpha(getFadedTextColor(), alpha));
+            StaticLayout layout = simpleLayoutFor(idx, line, textSizeNormal,
+                    ColorUtil.adjustAlpha(getFadedTextColor(), alpha));
+            y -= layout.getHeight(); // y 指向该行顶部
             drawLayoutAt(canvas, layout, y);
             y -= lineSpacing;
         }
         
         // 当前行（逐字颜色）
-        StaticLayout currentLayout = buildCurrentLineLayout(lines.get(currentLineIndex), textSizeCurrent, textColorNormal);
         drawLayoutAt(canvas, currentLayout, currentTop);
         
-        // 下2行
+        // 下2行（缓存布局）
         y = currentBottom + lineSpacing;
         for (int offset = 1; offset <= 2; offset++) {
             int idx = currentLineIndex + offset;
             if (idx >= lines.size()) break;
             KrcParser.LyricLine line = lines.get(idx);
             float alpha = 1.0f - Math.abs(offset) * 0.2f; // 0.8, 0.6
-            StaticLayout layout = buildSimpleLayout(line, textSizeNormal, ColorUtil.adjustAlpha(getFadedTextColor(), alpha));
+            StaticLayout layout = simpleLayoutFor(idx, line, textSizeNormal,
+                    ColorUtil.adjustAlpha(getFadedTextColor(), alpha));
             drawLayoutAt(canvas, layout, y);
-            y += getWrappedHeight(line.text, textSizeNormal) + lineSpacing;
+            y += layout.getHeight() + lineSpacing;
         }
     }
     
@@ -747,18 +775,19 @@ public class LyricView extends View {
         if (currentLineIndex < 0) {
             float y = viewHeight * 0.3f;
             for (int i = 0; i < lines.size(); i++) {
-                float h = getWrappedHeight(lines.get(i).text, i == 0 ? currentSize : otherSize);
+                StaticLayout layout;
+                if (i == 0) {
+                    // 第一行用当前行样式（黄色高亮）
+                    layout = buildCurrentLineLayout(lines.get(i), currentSize, textColorNormal);
+                } else {
+                    float alpha = Math.max(0.15f, 1.0f - i * 0.1f);
+                    layout = simpleLayoutFor(i, lines.get(i), otherSize,
+                            ColorUtil.adjustAlpha(getFadedTextColor(), alpha));
+                }
+                float h = layout.getHeight();
+                // 只绘制在视图范围内（含少量余量）的行
                 if (y + h > -50 && y < viewHeight + 50) {
-                    if (i == 0) {
-                        // 第一行用当前行样式（黄色高亮）
-                        StaticLayout layout = buildCurrentLineLayout(lines.get(i), currentSize, textColorNormal);
-                        drawLayoutAt(canvas, layout, y);
-                    } else {
-                        float alpha = Math.max(0.15f, 1.0f - i * 0.1f);
-                        StaticLayout layout = buildSimpleLayout(lines.get(i), otherSize,
-                                ColorUtil.adjustAlpha(getFadedTextColor(), alpha));
-                        drawLayoutAt(canvas, layout, y);
-                    }
+                    drawLayoutAt(canvas, layout, y);
                 }
                 y += h + lineSpacing;
                 if (y > viewHeight + 200) break;
@@ -766,37 +795,43 @@ public class LyricView extends View {
             return;
         }
         
-        // 计算当前行之前所有行的累积高度（按其他行字号）
+        // 当前行的布局（高度从布局取）
+        StaticLayout currentLayout = buildCurrentLineLayout(lines.get(currentLineIndex), currentSize, textColorNormal);
+        float currentH = currentLayout.getHeight();
+        
+        // 计算当前行之前所有行的累积高度（按其他行字号；布局全部走缓存，不再逐行排版）
         float contentBeforeCurrent = 0;
         for (int i = 0; i < currentLineIndex; i++) {
-            contentBeforeCurrent += getWrappedHeight(lines.get(i).text, otherSize) + lineSpacing;
+            StaticLayout layout = simpleLayoutFor(i, lines.get(i), otherSize, getFadedTextColor());
+            contentBeforeCurrent += layout.getHeight() + lineSpacing;
         }
         
-        float currentH = getWrappedHeight(lines.get(currentLineIndex).text, currentSize);
         float currentCenter = contentBeforeCurrent + currentH / 2;
         
         // 偏移量：让当前行居中于视图
         float offsetY = viewHeight / 2f - currentCenter;
         
-        // 绘制可见行
+        // 绘制可见行（非当前行用缓存）
         float y = offsetY;
+        boolean currentDrawn = false;
         for (int i = 0; i < lines.size(); i++) {
             boolean isCurrent = (i == currentLineIndex);
-            float size = isCurrent ? currentSize : otherSize;
-            float h = getWrappedHeight(lines.get(i).text, size);
+            float h;
+            StaticLayout layout;
+            if (isCurrent) {
+                layout = currentLayout;
+                currentDrawn = true;
+            } else {
+                int dist = Math.abs(i - currentLineIndex);
+                float alpha = Math.max(0.15f, 1.0f - dist * 0.18f);
+                layout = simpleLayoutFor(i, lines.get(i), otherSize,
+                        ColorUtil.adjustAlpha(getFadedTextColor(), alpha));
+            }
+            h = layout.getHeight();
             
             // 只绘制在视图范围内（含少量余量）的行
             if (y + h > -50 && y < viewHeight + 50) {
-                if (isCurrent) {
-                    StaticLayout layout = buildCurrentLineLayout(lines.get(i), currentSize, textColorNormal);
-                    drawLayoutAt(canvas, layout, y);
-                } else {
-                    int dist = Math.abs(i - currentLineIndex);
-                    float alpha = Math.max(0.15f, 1.0f - dist * 0.18f);
-                    int color = ColorUtil.adjustAlpha(getFadedTextColor(), alpha);
-                    StaticLayout layout = buildSimpleLayout(lines.get(i), otherSize, color);
-                    drawLayoutAt(canvas, layout, y);
-                }
+                drawLayoutAt(canvas, layout, y);
             }
             
             y += h + lineSpacing;
@@ -804,6 +839,7 @@ public class LyricView extends View {
             // 已经完全超出视图底部，提前退出
             if (y > viewHeight + 200) break;
         }
+        if (!currentDrawn) drawLayoutAt(canvas, currentLayout, 0); // 保险：极端降本不丢当前行
     }
     
     // ===== 卡拉OK模式（当前行 + 下一行）=====
@@ -813,28 +849,26 @@ public class LyricView extends View {
         
         if (currentLineIndex < 0 || currentLineIndex >= lines.size()) {
             if (!lines.isEmpty()) {
-                float firstH = getWrappedHeight(lines.get(0).text, textSizeKaraoke);
                 StaticLayout firstLayout = buildCurrentLineLayout(lines.get(0), textSizeKaraoke, ColorUtil.adjustAlpha(getFadedTextColor(), 0.6f));
-                drawLayoutAt(canvas, firstLayout, centerY - firstH / 2);
+                drawLayoutAt(canvas, firstLayout, centerY - firstLayout.getHeight() / 2);
             }
             return;
         }
         
         // 当前行（大字，逐字颜色，未播放字为淡色）
         KrcParser.LyricLine currentLine = lines.get(currentLineIndex);
-        float currentH = getWrappedHeight(currentLine.text, textSizeKaraoke);
+        StaticLayout currentLayout = buildCurrentLineLayout(currentLine, textSizeKaraoke, ColorUtil.adjustAlpha(getFadedTextColor(), 0.6f));
+        float currentH = currentLayout.getHeight();
         float currentTop = centerY - currentH / 2;
         float currentBottom = centerY + currentH / 2;
         
-        StaticLayout currentLayout = buildCurrentLineLayout(currentLine, textSizeKaraoke, ColorUtil.adjustAlpha(getFadedTextColor(), 0.6f));
         drawLayoutAt(canvas, currentLayout, currentTop);
         
-        // 下一行（半透明预览）
+        // 下一行（半透明预览；缓存布局）
         if (currentLineIndex + 1 < lines.size()) {
-            KrcParser.LyricLine nextLine = lines.get(currentLineIndex + 1);
-            float nextTop = currentBottom + lineSpacing;
-            StaticLayout nextLayout = buildSimpleLayout(nextLine, textSizeKaraoke, ColorUtil.adjustAlpha(getFadedTextColor(), 0.6f));
-            drawLayoutAt(canvas, nextLayout, nextTop);
+            StaticLayout nextLayout = simpleLayoutFor(currentLineIndex + 1, lines.get(currentLineIndex + 1),
+                    textSizeKaraoke, ColorUtil.adjustAlpha(getFadedTextColor(), 0.6f));
+            drawLayoutAt(canvas, nextLayout, currentBottom + lineSpacing);
         }
     }
 }

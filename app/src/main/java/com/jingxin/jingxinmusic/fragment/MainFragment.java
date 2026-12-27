@@ -19,6 +19,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.text.Editable;
 import android.text.TextWatcher;
@@ -83,6 +84,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.Stack;
 import java.util.concurrent.ExecutorService;
@@ -177,6 +179,12 @@ public class MainFragment extends BaseFloatFragment {
     private long currentPlaylistId = PLAYLIST_LAYER_LIST;
     private String currentPlaylistName = null;
     private List<com.jingxin.jingxinmusic.model.Playlist> playlistCache = null;
+    // 歌单曲目缓存（key=歌单id）：搜索每键都会重读全部歌单曲目文件，防抖后仍避免重复磁盘IO；
+    // 在 loadPlaylistList（歌单增删改后都会走到）统一失效
+    private final Map<Long, List<Song>> playlistSongsCache = new java.util.concurrent.ConcurrentHashMap<>();
+    // 搜索防抖：每键全量过滤+可能读盘，快速输入时白做大量工作
+    private final Handler searchDebounceHandler = new Handler(Looper.getMainLooper());
+    private Runnable pendingSearchFilter;
 
     // 歌单栏（详情层：返回 + 歌单名）
     private View playlistBar;
@@ -698,12 +706,19 @@ public class MainFragment extends BaseFloatFragment {
 
             @Override
             public void onTextChanged(CharSequence s, int start, int before, int count) {
-                if (currentTab == 3) {
-                    filterPlaylistItems(s.toString());
-                } else {
-                    songAdapter.filter(s.toString());
-                }
-                updateCountText();
+                // 防抖：快速输入时不逐键全量过滤（歌单Tab每键还会读盘解析歌单）
+                if (pendingSearchFilter != null) searchDebounceHandler.removeCallbacks(pendingSearchFilter);
+                pendingSearchFilter = () -> {
+                    pendingSearchFilter = null;
+                    String text = etSearch.getText() == null ? "" : etSearch.getText().toString();
+                    if (currentTab == 3) {
+                        filterPlaylistItems(text);
+                    } else {
+                        songAdapter.filter(text);
+                    }
+                    updateCountText();
+                };
+                searchDebounceHandler.postDelayed(pendingSearchFilter, 200);
             }
 
             @Override
@@ -922,6 +937,11 @@ public class MainFragment extends BaseFloatFragment {
     @Override
     public void onDestroyView() {
         super.onDestroyView();
+        // 搜索防抖挂起任务清理
+        if (pendingSearchFilter != null) {
+            searchDebounceHandler.removeCallbacks(pendingSearchFilter);
+            pendingSearchFilter = null;
+        }
         if (coverRotationHelper != null) coverRotationHelper.release();
         if (shimmerAnimator != null) { shimmerAnimator.cancel(); shimmerAnimator = null; }
         try {
@@ -2296,6 +2316,7 @@ public class MainFragment extends BaseFloatFragment {
         currentPlaylistId = PLAYLIST_LAYER_LIST;
         currentPlaylistName = null;
         playlistBar.setVisibility(View.GONE);
+        playlistSongsCache.clear(); // 歌单层重建：曲目缓存失效重读
 
         List<BrowseItem> items = new ArrayList<>();
         List<Song> favSongs = FavoriteManager.loadFavorites(favDir);
@@ -2305,8 +2326,7 @@ public class MainFragment extends BaseFloatFragment {
         items.add(favCard);
         playlistCache = com.jingxin.jingxinmusic.util.PlaylistManager.loadAll(requireContext());
         for (com.jingxin.jingxinmusic.model.Playlist pl : playlistCache) {
-            List<Song> songs = com.jingxin.jingxinmusic.util.PlaylistManager
-                    .loadSongs(requireContext(), pl.id);
+            List<Song> songs = cachedPlaylistSongs(pl.id);
             BrowseItem card = BrowseItem.playlistCard(pl.name, pl.id, songs.size());
             card.playlistIsRadio = pl.isRadio; // 空电台歌单也用电台图标（元数据首曲定型）
             if (!songs.isEmpty()) {
@@ -2344,6 +2364,16 @@ public class MainFragment extends BaseFloatFragment {
             return FavoriteManager.loadFavorites(favDir);
         }
         return com.jingxin.jingxinmusic.util.PlaylistManager.loadSongs(requireContext(), currentPlaylistId);
+    }
+
+    /** 歌单曲目缓存读取（搜索/歌单列表层高频使用；loadPlaylistList 时整体失效） */
+    private List<Song> cachedPlaylistSongs(long playlistId) {
+        List<Song> cached = playlistSongsCache.get(playlistId);
+        if (cached == null) {
+            cached = com.jingxin.jingxinmusic.util.PlaylistManager.loadSongs(requireContext(), playlistId);
+            playlistSongsCache.put(playlistId, cached);
+        }
+        return cached;
     }
 
     /** 按音源分派 BrowseItem（歌单详情层，四源字段齐全可直接播放/加载封面） */
@@ -3507,8 +3537,7 @@ public class MainFragment extends BaseFloatFragment {
             if (playlistCache != null) {
                 for (com.jingxin.jingxinmusic.model.Playlist pl : playlistCache) {
                     if (q.isEmpty() || (pl.name != null && pl.name.toLowerCase().contains(q))) {
-                        List<Song> songs = com.jingxin.jingxinmusic.util.PlaylistManager
-                                .loadSongs(requireContext(), pl.id);
+                        List<Song> songs = cachedPlaylistSongs(pl.id); // 缓存曲目，不再每键逐歌单读盘
                         BrowseItem card = BrowseItem.playlistCard(pl.name, pl.id, songs.size());
                         card.playlistIsRadio = pl.isRadio; // 空电台歌单也用电台图标（元数据首曲定型）
                         if (!songs.isEmpty()) {
@@ -3786,26 +3815,47 @@ public class MainFragment extends BaseFloatFragment {
 
     // ==================== 收藏刷新 ====================
 
+    // 收藏刷新代瓶：异步读盘+匹配，回来时只应用最新一次结果
+    private int favoritesRefreshSeq = 0;
+
     private void refreshFavorites() {
-        List<Song> favSongs = FavoriteManager.loadFavorites(favDir);
-        List<Song> merged = new ArrayList<>();
-        for (Song fav : favSongs) {
-            Song matched = findSongInList(allSongs, fav.filePath);
-            merged.add(matched != null ? matched : fav);
-        }
-        songAdapter.setFavoriteSongs(merged);
-        songAdapter.setAllSongs(allSongs);
-        if (currentTab == 3) {
-            updateCountText();
-        }
+        // 旧实现：主线程读 favorites.json + 逐收藏 O(fav×all) 线性匹配，回前台/刷新频繁时卡顿。
+        // 现：读盘+path→Song 索引匹配全部入线程池，回到主线程只绑定 Adapter（代瓶防旧结果覆盖新结果）
+        final int seq = ++favoritesRefreshSeq;
+        final List<Song> allSnapshot = allSongs;
+        executor.execute(() -> {
+            List<Song> favSongs = FavoriteManager.loadFavorites(favDir);
+            java.util.HashMap<String, Song> index = null;
+            if (allSnapshot != null && !allSnapshot.isEmpty()) {
+                index = new java.util.HashMap<>(allSnapshot.size() * 2);
+                for (Song s : allSnapshot) {
+                    if (s.filePath != null) index.put(s.filePath, s);
+                }
+            }
+            List<Song> merged = new ArrayList<>(favSongs.size());
+            for (Song fav : favSongs) {
+                Song matched = (index != null && fav.filePath != null) ? index.get(fav.filePath) : null;
+                merged.add(matched != null ? matched : fav);
+            }
+            final List<Song> result = merged;
+            postToUiIfFresh(seq, () -> {
+                songAdapter.setFavoriteSongs(result);
+                songAdapter.setAllSongs(allSongs);
+                if (currentTab == 3) {
+                    updateCountText();
+                }
+            });
+        });
     }
 
-    private Song findSongInList(List<Song> list, String filePath) {
-        if (filePath == null) return null;
-        for (Song s : list) {
-            if (s.filePath != null && s.filePath.equals(filePath)) return s;
-        }
-        return null;
+    /** 回主线程执行；代瓶已过期（有更新请求）或视图已销毁则丢弃 */
+    private void postToUiIfFresh(int seq, Runnable action) {
+        if (mRootView == null) return;
+        mRootView.post(() -> {
+            if (seq != favoritesRefreshSeq) return; // 旧结果：自行作废
+            if (mRootView == null || isActivityGone()) return;
+            action.run();
+        });
     }
 
     // ==================== 权限与扫描 ====================
@@ -4010,25 +4060,34 @@ public class MainFragment extends BaseFloatFragment {
         }
 
         Context ctx = requireContext();
-        List<Song> cached = MusicScanner.loadCache(ctx);
-
-        if (cached != null && !cached.isEmpty()) {
-            applyScanResult(cached, ctx);
-            if (tryAutoResume) autoResumeLastPlayed(cached);
-            // 缓存有效，无需后台全量扫描，避免返回列表页时重复刷新
-            synchronized (scanLock) {
-                isScanning = false;
-            }
-            return;
-        }
-
-        tvLoading.setVisibility(View.VISIBLE);
-        tvSongCount.setText("正在扫描音乐...");
-        rvBrowse.setVisibility(View.GONE);
-        browseLoading.setVisibility(View.VISIBLE);
-
         final boolean finalTryAutoResume = tryAutoResume;
+
+        // 冷启动缓存读取（大 JSON 解析，千首级）移出主线程：缓存命中时首屏由回主线程的
+        // applyScanResult 驱动，主线程不再承担解析开销；无缓存则接着跑全量扫描
         executor.execute(() -> {
+            List<Song> cached = MusicScanner.loadCache(ctx);
+
+            if (cached != null && !cached.isEmpty()) {
+                runOnUi(() -> {
+                    if (isActivityGone()) return;
+                    synchronized (scanLock) {
+                        isScanning = false;
+                    }
+                    applyScanResult(cached, ctx);
+                    if (finalTryAutoResume) autoResumeLastPlayed(cached);
+                });
+                // 缓存有效，无需后台全量扫描，避免返回列表页时重复刷新
+                return;
+            }
+
+            runOnUi(() -> {
+                if (isActivityGone()) return;
+                tvLoading.setVisibility(View.VISIBLE);
+                tvSongCount.setText("正在扫描音乐...");
+                rvBrowse.setVisibility(View.GONE);
+                browseLoading.setVisibility(View.VISIBLE);
+            });
+
             if (!isActivityGone()) MusicScanner.triggerMediaScan(ctx);
             List<Song> songs = MusicScanner.scanMusic(ctx);
             runOnUi(() -> {

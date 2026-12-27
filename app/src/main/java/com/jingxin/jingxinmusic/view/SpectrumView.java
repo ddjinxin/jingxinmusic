@@ -141,6 +141,42 @@ public class SpectrumView extends View implements BassSource {
     private float[] barOffsetData;
     /** 原始低频能量（0~1）：前 6 个 bin 幅值均值 / 当帧峰值，无样式映射、无平滑 */
     private float rawLowLevel;
+
+    // ===== 每帧零分配改造（性能关键：旧实现多个样式在 onDraw/数据帧路径每次 new 数组/Path/Shader）=====
+    // 渐变柱状：基础 shader（局部坐标 v:0=柱底→1=柱顶）+ 每柱 localMatrix 把渐变段映射到 [top,h]，
+    // 替代每柱每帧 new LinearGradient（1080p 竖屏 40+ 柱，60fps 每秒数千次分配）
+    private LinearGradient gradBarShader;
+    private final int[] gradBarShaderColors = new int[3];
+    private final android.graphics.Matrix gradBarMatrix = new android.graphics.Matrix();
+    private int gradBarShaderW = -1, gradBarShaderH = -1;
+    // 波浪线：坐标数组/两个路径/两个渐变 复用（渐变仅随颜色与宽高变化重建）
+    private float[] wavePointsX = new float[0];
+    private float[] wavePointsY = new float[0];
+    private final Path waveFillPath = new Path();
+    private final Path waveStrokePath = new Path();
+    private LinearGradient waveFillShader;
+    private float waveFillShaderH = -1;
+    private int waveFillShaderC0, waveFillShaderC1;
+    private LinearGradient waveStrokeShader;
+    private float waveStrokeShaderW = -1, waveStrokeShaderC0, waveStrokeShaderC1;
+    // 酷狗：每帧柱顶/左右边界复用数组
+    private float[] kugouBarTops = new float[0];
+    private float[] kugouColLeft = new float[0];
+    private float[] kugouColRight = new float[0];
+    // 圆环：端点二维数组复用（保留 float[][] 签名，容量变化时一次性重建）
+    private float[][] ringInnerPoints = new float[0][];
+    private float[][] ringOuterPoints = new float[0][];
+    // 波浪圆环：Bean 对象池（替代每 bin 每 new）+ SweepGradient 按圆心缓存
+    private final java.util.ArrayList<WaveRingBean> waveRingBeanPool = new java.util.ArrayList<>();
+    private float waveRingSweepCx = Float.MIN_VALUE, waveRingSweepCy;
+    // AiVoice：能量数组复用
+    private final float[] aiVoiceEnergies = new float[3];
+    // 高斯平滑：核按 sigma 缓存 + 结果缓冲复用（每 FFT 帧调用，约43次/秒）
+    private double[] gaussKernel;
+    private float gaussSigmaCached = -1f;
+    private float[] gaussResult;
+    // FFT 数据帧触发的失效节流（避免与 16ms 动画循环叠加时重绘超 60Hz）
+    private long lastDataInvalidateNs;
     
     
     // 峰值指示器
@@ -1056,16 +1092,31 @@ public class SpectrumView extends View implements BassSource {
         int[] colors = customBarColors != null ? customBarColors :
                 (tintColors != null ? tintColors :
                 (isNightMode ? nightGradientColors : gradientColors));
+        // 基础 shader 仅随 颜色/视图尺寸 变化重建；每柱通过 localMatrix 把 [top,h] 映射到 [0,1]，
+        // 渐变分布（底 colors[0] → 中 colors[1] → 顶透明）与旧「每柱新建」完全一致
+        if (gradBarShader == null || w != gradBarShaderW || h != gradBarShaderH
+                || gradBarShaderColors[0] != colors[0] || gradBarShaderColors[1] != colors[1]) {
+            gradBarShaderColors[0] = colors[0];
+            gradBarShaderColors[1] = colors[1];
+            gradBarShaderColors[2] = 0x00000000;
+            gradBarShader = new LinearGradient(0f, 0f, 0f, 1f,
+                    new int[]{colors[0], colors[1], 0x00000000},
+                    new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP);
+            gradBarShaderW = w;
+            gradBarShaderH = h;
+        }
+        gradPaint.setShader(gradBarShader);
         for (int i = 0; i < count; i++) {
             float f3 = d[i];                         // 柱高 = 显示值直译像素（静心满幅，cap=条带高）
             float top = f3 <= 10f ? h - 10f : h - f3;    // 10px 保底
             float x = 5f + i * (15f + gap);                 // 左右各 5px，柱宽 15px
-            float cx = x + 7.5f;                           // 渐变轴 = 柱中心
-            gradPaint.setShader(new LinearGradient(cx, h, cx, top,
-                    new int[]{colors[0], colors[1], 0x00000000},
-                    null, Shader.TileMode.MIRROR));
+            // 柱高→渐变段：scale/translate 后 v=0 在柱底(=colors[0])、v=1 在柱顶(=透明)
+            gradBarMatrix.setScale(1f, top - h);
+            gradBarMatrix.postTranslate(x + 7.5f, h);
+            gradBarShader.setLocalMatrix(gradBarMatrix);
             canvas.drawRoundRect(x, top, x + 15f, h, 7.5f, 7.5f, gradPaint);
         }
+        gradBarShader.setLocalMatrix(null);
         gradPaint.setShader(null);
     }
 
@@ -1139,9 +1190,13 @@ public class SpectrumView extends View implements BassSource {
             barHeights[i] += (targetBarHeights[i] - barHeights[i]) * 0.5f;
         }
         
-        // 计算每个数据点的坐标
-        float[] pointsX = new float[currentCount];
-        float[] pointsY = new float[currentCount];
+        // 复用坐标数组/路径/渐变，每帧零分配（渐变仅随颜色与宽高重建）
+        if (wavePointsX.length < currentCount) {
+            wavePointsX = new float[currentCount];
+            wavePointsY = new float[currentCount];
+        }
+        float[] pointsX = wavePointsX;
+        float[] pointsY = wavePointsY;
         for (int i = 0; i < currentCount; i++) {
             pointsX[i] = i * spacing + spacing / 2;
             float h = Math.max(6f, barHeights[i]);
@@ -1150,7 +1205,8 @@ public class SpectrumView extends View implements BassSource {
         }
         
         // 构建贝塞尔曲线路径（填充区域：曲线 → 右下角 → 左下角）
-        Path fillPath = new Path();
+        Path fillPath = waveFillPath;
+        fillPath.rewind();
         fillPath.moveTo(0, viewHeight);
         fillPath.lineTo(pointsX[0], pointsY[0]);
         for (int i = 0; i < currentCount - 1; i++) {
@@ -1169,15 +1225,23 @@ public class SpectrumView extends View implements BassSource {
         fillPath.lineTo(viewWidth, viewHeight);
         fillPath.close();
         
-        // 绘制渐变填充：深金 → 亮金（从上到下，光晕模式跟随封面双色）
-        waveFillPaint.setShader(new LinearGradient(0, 0, 0, viewHeight,
-                Color.argb(120, Color.red(colors[0]), Color.green(colors[0]), Color.blue(colors[0])),
-                Color.argb(30, Color.red(colors[1]), Color.green(colors[1]), Color.blue(colors[1])),
-                Shader.TileMode.CLAMP));
+        // 绘制渐变填充：深金 → 亮金（从上到下，光晕模式跟随封面双色；缓存复用）
+        if (waveFillShader == null || waveFillShaderH != viewHeight
+                || waveFillShaderC0 != colors[0] || waveFillShaderC1 != colors[1]) {
+            waveFillShaderH = viewHeight;
+            waveFillShaderC0 = colors[0];
+            waveFillShaderC1 = colors[1];
+            waveFillShader = new LinearGradient(0, 0, 0, viewHeight,
+                    Color.argb(120, Color.red(colors[0]), Color.green(colors[0]), Color.blue(colors[0])),
+                    Color.argb(30, Color.red(colors[1]), Color.green(colors[1]), Color.blue(colors[1])),
+                    Shader.TileMode.CLAMP);
+        }
+        waveFillPaint.setShader(waveFillShader);
         canvas.drawPath(fillPath, waveFillPaint);
         
         // 构建描边路径（只画曲线，不封底）
-        Path strokePath = new Path();
+        Path strokePath = waveStrokePath;
+        strokePath.rewind();
         strokePath.moveTo(pointsX[0], pointsY[0]);
         for (int i = 0; i < currentCount - 1; i++) {
             float midX = (pointsX[i] + pointsX[i + 1]) / 2;
@@ -1187,8 +1251,15 @@ public class SpectrumView extends View implements BassSource {
         strokePath.quadTo(pointsX[currentCount - 1], pointsY[currentCount - 1],
                 pointsX[currentCount - 1], pointsY[currentCount - 1]);
         
-        // 绘制曲线描边（金黄色渐变，光晕模式跟随封面双色）
-        waveStrokePaint.setShader(new LinearGradient(0, 0, viewWidth, 0, colors[0], colors[1], Shader.TileMode.CLAMP));
+        // 绘制曲线描边（金黄色渐变，光晕模式跟随封面双色；缓存复用）
+        if (waveStrokeShader == null || waveStrokeShaderW != viewWidth
+                || waveStrokeShaderC0 != colors[0] || waveStrokeShaderC1 != colors[1]) {
+            waveStrokeShaderW = viewWidth;
+            waveStrokeShaderC0 = colors[0];
+            waveStrokeShaderC1 = colors[1];
+            waveStrokeShader = new LinearGradient(0, 0, viewWidth, 0, colors[0], colors[1], Shader.TileMode.CLAMP);
+        }
+        waveStrokePaint.setShader(waveStrokeShader);
         canvas.drawPath(strokePath, waveStrokePaint);
         
         // 波浪线峰值点：在波峰上方画小亮点
@@ -1331,8 +1402,13 @@ public class SpectrumView extends View implements BassSource {
             scale = (viewHeight - minBarPx) / maxBarHeight;
         }
         
-        // 计算每根柱子的barTop和能量块位置
-        float[] barTops = new float[currentCount];
+        // 计算每根柱子的barTop和能量块位置（复用数组，容量变化时一次性扩容）
+        if (kugouBarTops.length < currentCount) {
+            kugouBarTops = new float[currentCount];
+            kugouColLeft = new float[currentCount];
+            kugouColRight = new float[currentCount];
+        }
+        float[] barTops = kugouBarTops;
         for (int i = 0; i < currentCount; i++) {
             float dist = (i - centerIndex) / centerIndex;
             float bellWeight = (float) Math.exp(-(dist * dist) / (2 * sigma * sigma));
@@ -1349,9 +1425,9 @@ public class SpectrumView extends View implements BassSource {
             }
         }
         
-        // 计算每根柱子的x坐标
-        float[] colLeft = new float[currentCount];
-        float[] colRight = new float[currentCount];
+        // 计算每根柱子的x坐标（复用数组）
+        float[] colLeft = kugouColLeft;
+        float[] colRight = kugouColRight;
         for (int i = 0; i < currentCount; i++) {
             if (i == 0) {
                 colLeft[i] = compensate;
@@ -1460,7 +1536,7 @@ public class SpectrumView extends View implements BassSource {
         // index = data.length * (end + start) / 2
         // if index < data.length: (abs(abs(data[index])) - 2) * 1.5
         // else: (abs(abs(data[data.length - 1])) + 2) * 1.5
-        float[] energies = new float[3];
+        float[] energies = aiVoiceEnergies;
         float maxEnergy = 0f;
         for (int i = 0; i < 3; i++) {
             int index = (int) (barHeights.length * (aiVoiceEnd[i] + aiVoiceStart[i]) / 2f);
@@ -1643,10 +1719,14 @@ public class SpectrumView extends View implements BassSource {
         canvas.save();
         canvas.rotate(currentRotation, cx, cy);
         
-        // 计算所有频段的角度和端点
+        // 计算所有频段的角度和端点（复用二维数组，容量变化时一次性重建）
         // 原版: positionAngle = i * 1.0f / total * 360
-        float[][] innerPoints = new float[total][2];
-        float[][] outerPoints = new float[total][2];
+        if (ringInnerPoints.length < total) {
+            ringInnerPoints = new float[total][2];
+            ringOuterPoints = new float[total][2];
+        }
+        float[][] innerPoints = ringInnerPoints;
+        float[][] outerPoints = ringOuterPoints;
         
         for (int i = 0; i < total; i++) {
             float positionAngle = i * 1.0f / total * 360f;
@@ -2092,7 +2172,9 @@ public class SpectrumView extends View implements BassSource {
                     // dataVal归一化到0~1，再映射到amplitude
                     float normVal = dataVal / 256f;
                     
-                    WaveRingBean bean = new WaveRingBean();
+                    WaveRingBean bean = waveRingBeanPool.isEmpty()
+                            ? new WaveRingBean()
+                            : waveRingBeanPool.remove(waveRingBeanPool.size() - 1);
                     bean.angle = angle;
                     bean.powerPercent = normVal;
                     
@@ -2151,7 +2233,13 @@ public class SpectrumView extends View implements BassSource {
         if (isPlaying && !animRunning) {
             startAnimation();
         }
-        postInvalidate();
+        // 数据帧失效节流：自建动画循环每 16ms 已全屏失效，
+        // 这里仅在距上次数据触发 ≥15ms 时才失效，避免双路叠加超过 60Hz
+        long nowNs = System.nanoTime();
+        if (nowNs - lastDataInvalidateNs >= 15_000_000L) {
+            lastDataInvalidateNs = nowNs;
+            postInvalidate();
+        }
     }
     
     /**
@@ -2190,26 +2278,33 @@ public class SpectrumView extends View implements BassSource {
         if (data == null || data.length == 0) return data;
         
         int len = data.length;
-        float[] result = new float[len];
+        // 结果缓冲复用（与输入不同数组时）；输入即缓冲时退回新建防原地卷积自污染
+        if (gaussResult == null || gaussResult.length != len) gaussResult = new float[len];
+        float[] result = (data == gaussResult) ? new float[len] : gaussResult;
         
-        // 构建高斯核：size = (int)(6 * sigma)，确保奇数
+        // 构建高斯核：size = (int)(6 * sigma)，确保奇数；sigma 不变时复用上次核
         int kernelSize = (int) (6 * sigma);
         if (kernelSize % 2 == 0) kernelSize++;
         if (kernelSize < 3) kernelSize = 3;
         int half = kernelSize / 2;
         
-        // 计算高斯权重
-        double[] kernel = new double[kernelSize];
-        double sum = 0;
-        for (int i = -half; i <= half; i++) {
-            double w = Math.exp(-(i * i) / (2.0 * sigma * sigma));
-            kernel[i + half] = w;
-            sum += w;
+        if (gaussKernel == null || gaussSigmaCached != sigma || gaussKernel.length != kernelSize) {
+            if (gaussKernel == null || gaussKernel.length != kernelSize) {
+                gaussKernel = new double[kernelSize];
+            }
+            double sum = 0;
+            for (int i = -half; i <= half; i++) {
+                double w = Math.exp(-(i * i) / (2.0 * sigma * sigma));
+                gaussKernel[i + half] = w;
+                sum += w;
+            }
+            // 归一化
+            for (int i = 0; i < kernelSize; i++) {
+                gaussKernel[i] /= sum;
+            }
+            gaussSigmaCached = sigma;
         }
-        // 归一化
-        for (int i = 0; i < kernelSize; i++) {
-            kernel[i] /= sum;
-        }
+        double[] kernel = gaussKernel;
         
         // 卷积
         for (int i = 0; i < len; i++) {
@@ -2324,9 +2419,13 @@ public class SpectrumView extends View implements BassSource {
         
         float amplitude = coverRadius * (WAVE_RING_OUTER_RATIO - 1f);
         
-        // sweepGradient以圆心为中心，每帧更新中心点
-        waveRingSweepGradient = new android.graphics.SweepGradient(cx, cy,
-                new int[]{Color.GREEN, Color.RED, Color.BLUE, Color.GREEN}, null);
+        // sweepGradient 按圆心缓存（颜色固定，圆心稳定时避免每帧新建）
+        if (waveRingSweepGradient == null || cx != waveRingSweepCx || cy != waveRingSweepCy) {
+            waveRingSweepCx = cx;
+            waveRingSweepCy = cy;
+            waveRingSweepGradient = new android.graphics.SweepGradient(cx, cy,
+                    new int[]{Color.GREEN, Color.RED, Color.BLUE, Color.GREEN}, null);
+        }
         
         waveRingPaint.setShader(waveRingSweepGradient);
         waveRingPaint.setColor(Color.WHITE);

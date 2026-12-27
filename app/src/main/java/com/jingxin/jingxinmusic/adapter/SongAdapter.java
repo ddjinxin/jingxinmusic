@@ -22,10 +22,15 @@ import com.jingxin.jingxinmusic.util.ThemeColors;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * 多类型适配器：支持目录模式、全部模式、收藏模式
@@ -57,6 +62,21 @@ public class SongAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
     private boolean isNightMode = true;
     private boolean dynamicBgMode = false;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    // ===== 目录卡封面：磁盘IO 移出主线程 =====
+    // 旧实现在 onBind 同步遍历组内歌曲做 MediaRetriever 提取 + 磁盘解码，
+    // 无封面目录会扫完整个文件夹，收藏列表音滚即掉帧。
+    // 现改为：内存缓存命中秒回 → 未命中入线程池提取（按目录在途去重）→ 回来刷新对应 item
+    private static final ExecutorService folderCoverExecutor = Executors.newSingleThreadExecutor();
+    private static final android.util.LruCache<String, Bitmap> folderCoverCache =
+            new android.util.LruCache<String, Bitmap>(8 * 1024 * 1024) {
+                @Override
+                protected int sizeOf(String key, Bitmap value) {
+                    return value.getAllocationByteCount();
+                }
+            };
+    private final Set<String> folderCoverInFlight =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     public void setNightMode(boolean night) {
         isNightMode = night;
@@ -292,9 +312,47 @@ public class SongAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         holder.tvName.setTextColor(titleClr);
         holder.tvCount.setTextColor(subClr);
         holder.ivArrow.setColorFilter(subClr);
-        // 封面：内嵌封面 → 本地缓存文件 → 在线获取（对齐"优先读取本地封面"开关：
-        // 关闭时跳过内嵌/缓存直接在线；组内无本地文件时回退本地优先，避免无谓在线）
+        // 封面：内嵌封面提取/缓存解码是磁盘IO（MediaRetriever/BitmapFactory/File.exists 遍历），
+        // 全部移入线程池；内存缓存命中秒回，未命中异步提取，完成后按 item 身份校验再上屏。
+        // 优先级口径不变：内嵌封面 → 本地缓存 → 在线获取（对齐"优先读取本地封面"开关）
         holder.ivCover.setImageResource(R.drawable.bg_folder_cover);
+        String folderKey = folderCoverKey(fi);
+        Bitmap cachedCover = folderCoverCache.get(folderKey);
+        if (cachedCover != null) {
+            holder.ivCover.setImageBitmap(cachedCover);
+        } else if (folderCoverInFlight.add(folderKey)) {
+            folderCoverExecutor.execute(() -> {
+                Bitmap cover = extractFolderCover(fi);
+                folderCoverInFlight.remove(folderKey);
+                if (cover != null) folderCoverCache.put(folderKey, cover);
+                mainHandler.post(() -> {
+                    int pos = holder.getBindingAdapterPosition();
+                    boolean stillCurrent = pos != RecyclerView.NO_POSITION
+                            && pos < displayItems.size() && displayItems.get(pos) == fi;
+                    if (cover != null && stillCurrent) {
+                        holder.ivCover.setImageBitmap(cover);
+                    } else if (cover == null) {
+                        // 本地全无：走在线获取（与原路径一致，仅多了一道 holder 过期保护）
+                        fetchFolderCoverOnline(fi, holder);
+                    }
+                });
+            });
+        }
+        // 在途/失败不重复发在线请求：coverLoaded 标记保持原语义
+        holder.itemView.setOnClickListener(v -> {
+            fi.expanded = !fi.expanded;
+            refreshDisplay();
+        });
+    }
+
+    /** 目录卡封面缓存键：目录路径稳定唯一（无路径时退回 名称+首曲） */
+    private static String folderCoverKey(FolderInfo fi) {
+        if (fi.folderPath != null && !fi.folderPath.isEmpty()) return fi.folderPath;
+        return fi.folderName + "|" + (fi.songs.isEmpty() ? "" : fi.songs.get(0).title);
+    }
+
+    /** 在后台线程提取目录卡本地封面（原 bindFolder 内联逻辑，口径不变） */
+    private Bitmap extractFolderCover(FolderInfo fi) {
         boolean preferLocal = com.jingxin.jingxinmusic.fragment.SettingsFragment.isLocalCoverPriority(context);
         if (!preferLocal) {
             boolean anyLocal = false;
@@ -306,8 +364,7 @@ public class SongAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         Bitmap localCover = null;
         for (Song s : fi.songs) {
             // 1. 尝试提取内嵌封面（开关关闭时跳过）
-            //    http(s) URL（收藏的 WebDAV 歌）跳过：MediaRetriever 打不开需认证的
-            //    WebDAV 且无超时保护，bindFolder 在主线程会卡 30~60s
+            //    http(s) URL（收藏的 WebDAV 歌）跳过：MediaRetriever 打不开需认证的 WebDAV
             if (preferLocal && localCover == null && s.filePath != null
                     && !s.filePath.startsWith("http://") && !s.filePath.startsWith("https://")) {
                 localCover = CoverFetcher.extractEmbeddedCover(s.filePath, 200, 200);
@@ -321,25 +378,29 @@ public class SongAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
             }
             if (localCover != null) break;
         }
-        if (localCover != null) {
-            holder.ivCover.setImageBitmap(localCover);
-        } else if (!fi.coverLoaded && !fi.songs.isEmpty()) {
-            fi.coverLoaded = true;
-            Song first = fi.songs.get(0);
-            String artist = "<unknown>".equals(first.artist) ? "" : first.artist;
-            CoverFetcher.fetchCover(first.title, artist, new CoverFetcher.CoverCallback() {
-                @Override
-                public void onCoverFetched(Bitmap bmp) {
-                    saveCoverFile(context, first, bmp);
-                    mainHandler.post(() -> holder.ivCover.setImageBitmap(bmp));
-                }
-                @Override
-                public void onError(String msg) {}
-            });
-        }
-        holder.itemView.setOnClickListener(v -> {
-            fi.expanded = !fi.expanded;
-            refreshDisplay();
+        return localCover;
+    }
+
+    /** 目录卡在线拉封面（原内联逻辑，加了 holder 过期保护与缓存回填） */
+    private void fetchFolderCoverOnline(FolderInfo fi, FolderViewHolder holder) {
+        if (fi.coverLoaded || fi.songs.isEmpty()) return;
+        fi.coverLoaded = true;
+        Song first = fi.songs.get(0);
+        String artist = "<unknown>".equals(first.artist) ? "" : first.artist;
+        CoverFetcher.fetchCover(first.title, artist, new CoverFetcher.CoverCallback() {
+            @Override
+            public void onCoverFetched(Bitmap bmp) {
+                saveCoverFile(context, first, bmp);
+                mainHandler.post(() -> {
+                    int pos = holder.getBindingAdapterPosition();
+                    if (pos != RecyclerView.NO_POSITION && pos < displayItems.size()
+                            && displayItems.get(pos) == fi) {
+                        holder.ivCover.setImageBitmap(bmp);
+                    }
+                });
+            }
+            @Override
+            public void onError(String msg) {}
         });
     }
 
