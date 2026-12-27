@@ -78,7 +78,11 @@ public abstract class StagePage {
     /** 宿主（Fragment）前后台闸门：车机 ROM 退后台不下发窗口隐藏，帧链动画需宿主生命周期兜底（无动画背景页空桩） */
     public void setHostResumed(boolean resumed) {}
 
-    /** 效果页全屏遮挡时暂停皮肤背景帧链（被完全遮挡仍算 isShown，需显式停；无背景页空桩） */
+    /**
+     * 效果页全屏遮挡时的统一渲染暂停闸门：被完全遮挡仍算 isShown，需显式停。
+     * 实现方应同时暂停本页全部常驻渲染件（皮肤背景帧链/封面旋转/频谱动画），
+     * suspended=false 时恢复；无渲染件页空桩（无背景页空桩同义）。
+     */
     public void setBackdropSuspended(boolean suspended) {}
 
     // ===== 旧 Scene 接口兼容映射（双轨期 Fragment 统一调度用） =====

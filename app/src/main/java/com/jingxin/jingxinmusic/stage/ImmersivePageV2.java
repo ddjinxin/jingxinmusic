@@ -1023,6 +1023,10 @@ public class ImmersivePageV2 extends StagePage {
         if (installed) for (BackdropViewBase v : backdrops()) v.setHostResumed(resumed && !backdropSuspended);
     }
 
+    /**
+     * 效果页全屏遮挡统一渲染暂停闸门（StagePage 协议）：同时收口皮肤背景与频谱动画。
+     * 沉浸页封面为静态展示（无旋转链），无可停旋转；恢复不主动启频谱（setPlaying 幂等）。
+     */
     @Override
     public void setBackdropSuspended(boolean suspended) {
         backdropSuspended = suspended;
@@ -1031,5 +1035,8 @@ public class ImmersivePageV2 extends StagePage {
             v.setPlaying(playing && !suspended);
             v.setHostResumed(bgHostResumed && !suspended);
         }
+        boolean sp = playing && !suspended;
+        spectrum.setPlaying(sp);
+        spectrumL.setPlaying(sp);
     }
 }

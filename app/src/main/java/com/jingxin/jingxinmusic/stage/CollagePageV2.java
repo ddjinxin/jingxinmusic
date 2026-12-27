@@ -320,7 +320,19 @@ private void revealTopBar() {
             if (cardSpectrum != null) cardSpectrum.setVisibility(View.GONE);
             if (cardSpectrumL != null) cardSpectrumL.setVisibility(View.GONE);
             if (cardTextLayer != null) cardTextLayer.setVisibility(View.GONE);
+            if (favPulse != null) favPulse.setVisibility(View.GONE);
+            // 频谱动画停链（GONE 只影响上屏，SpectrumView 循环无可见性闸门须显式停）
+            if (cardSpectrum != null) cardSpectrum.setPlaying(false);
+            if (cardSpectrumL != null) cardSpectrumL.setPlaying(false);
+            // 拼贴墙全屏不透明，被效果页盖住期间停帧（本页墙自遮背景本就恒停）
+            if (wall != null) wall.setPlaying(false);
+            if (wallL != null) wallL.setPlaying(false);
         } else {
+            // 恢复点频谱不主动 restart（幂等，数据帧唤醒）；墙恢复播放态
+            PlayerStateHub hb = hubRef();
+            boolean playing = hb.isPlaying();
+            if (wall != null) wall.setPlaying(playing);
+            if (wallL != null) wallL.setPlaying(playing);
             // 恢复点防竞态：墙 GONE 期间动画冻结，切回帧回调恢复时 dt 异常可能使
             // 展开/飞行一步到位瞬移；若本次同步跑在瞬移前（t 低→GONE），瞬移后几何
             // 静止回调不再来，文字层将卡死 GONE（歌名消失）。补帧+短延迟重试兑底
@@ -374,9 +386,10 @@ private void revealTopBar() {
         syncCardSpectrumPosition();
     }
 
-    /** 频谱数据分发到卡内实例（与其他风格同数据源同渲染），闲置那只不喂数 */
+    /** 频谱数据分发到卡内实例（与其他风格同数据源同渲染），闲置那只不喂数；效果页占用期一律不喂（配合停帧） */
     @Override
     public void feedSpectrumData(float[] magnitudes, float maxMag) {
+        if (effectPageActive) return;
         SpectrumView sp = h.isLandscapeMode ? cardSpectrumL : cardSpectrum;
         if (sp != null && sp.getVisibility() == View.VISIBLE) {
             sp.updateDTFMagnitudes(magnitudes, maxMag);

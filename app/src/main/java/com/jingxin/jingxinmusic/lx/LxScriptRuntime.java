@@ -49,7 +49,8 @@ public final class LxScriptRuntime {
     private static final long IDLE_DESTROY_MS = 10 * 60_000;
 
     public interface ResolveCallback {
-        void onResult(String url, String error);
+        /** @param lyric 脚本随直链附带的歌词（LRC 文本），未附带为 null */
+        void onResult(String url, String lyric, String error);
     }
 
     private static volatile LxScriptRuntime instance;
@@ -144,18 +145,18 @@ public final class LxScriptRuntime {
             LxScriptStore store = LxScriptStore.get(appCtx);
             String active = store.getActive();
             if (active == null) {
-                safeDone(cb, null, "未导入洛雪脚本，请先在洛雪音源页导入");
+                safeDone(cb, null, null, "未导入洛雪脚本，请先在洛雪音源页导入");
                 return;
             }
             Runnable doResolve = () -> {
                 if (state == STATE_FAILED) {
                     // 脚本本身没起来（语法错/握手失败）：回真实原因，别误报成"不支持该音质"
-                    safeDone(cb, null, stateError != null ? stateError : "洛雪脚本加载失败");
+                    safeDone(cb, null, null, stateError != null ? stateError : "洛雪脚本加载失败");
                     return;
                 }
                 if (!supports(source, quality)) {
                     // 脚本没声明该平台/音质：直接按失败降档处理
-                    safeDone(cb, null, "当前脚本不支持 " + quality);
+                    safeDone(cb, null, null, "当前脚本不支持 " + quality);
                     return;
                 }
                 String rk = "req_" + (++seq);
@@ -184,7 +185,7 @@ public final class LxScriptRuntime {
                     ResolveCallback c = pendingRequests.remove(rk);
                     if (c != null) {
                         Log.w(TAG, "解析超时: " + rk + " (gen=" + gen + ")");
-                        safeDone(c, null, "脚本解析超时（" + quality + "），可尝试更换脚本");
+                        safeDone(c, null, null, "脚本解析超时（" + quality + "），可尝试更换脚本");
                     }
                 }, REQUEST_TIMEOUT);
             };
@@ -385,7 +386,7 @@ public final class LxScriptRuntime {
                 if (debug) Log.d(TAG, "脚本回包: " + rk + " status=" + ok
                         + (ok ? "" : " err=" + d.optString("errorMessage", "")));
                 if (!ok) {
-                    safeDone(cb, null, d.optString("errorMessage", "脚本解析失败"));
+                    safeDone(cb, null, null, d.optString("errorMessage", "脚本解析失败"));
                     break;
                 }
                 JSONObject result = d.optJSONObject("result");
@@ -393,9 +394,10 @@ public final class LxScriptRuntime {
                 String url = data == null ? "" : data.optString("url", "");
                 if (url.isEmpty()) {
                     // 回了 status 但没给直链：按失败回，整曲记账由 Service 终点处理
-                    safeDone(cb, null, "脚本未返回有效直链");
+                    safeDone(cb, null, null, "脚本未返回有效直链");
                 } else {
-                    safeDone(cb, url, null);
+                    // 歌词掘附：脚本后端常随直链带回歌词（星海实测 lrc 字段），透传给上层落本地缓存
+                    safeDone(cb, url, data.optString("lyric", null), null);
                 }
                 break;
             }
@@ -512,12 +514,12 @@ public final class LxScriptRuntime {
      * 撤卡记账已移至 MusicPlayerService（方案A：整曲全音质失败终点计一次）。
      * 本类不再做平台健康度判定，只负责把结果回投调用方。
      */
-    private void safeDone(ResolveCallback cb, String url, String error) {
-        if (cb != null) main.post(() -> cb.onResult(url, error));
+    private void safeDone(ResolveCallback cb, String url, String lyric, String error) {
+        if (cb != null) main.post(() -> cb.onResult(url, lyric, error));
     }
 
     private void failAllPending(String reason) {
-        for (ResolveCallback cb : pendingRequests.values()) safeDone(cb, null, reason);
+        for (ResolveCallback cb : pendingRequests.values()) safeDone(cb, null, null, reason);
         pendingRequests.clear();
     }
 

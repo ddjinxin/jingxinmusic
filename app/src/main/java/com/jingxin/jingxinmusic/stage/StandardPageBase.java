@@ -1273,13 +1273,34 @@ public class StandardPageBase extends StagePage {
         if (installed) for (BackdropViewBase v : backdrops()) v.setHostResumed(resumed && !backdropSuspended);
     }
 
+    /**
+     * 效果页全屏遮挡统一渲染暂停闸门：底层页被盖住仍 isShown，须显式停帧。
+     * 同时收口本页全部常驻渲染件（皮肤背景/封面旋转/频谱动画），防止双场景并行。
+     * 恢复（false）时频谱不主动启链：沿用 setPlaying 幂等，由下一帧数据广播自然唤醒；
+     * 拼贴页覆写守卫恒 true（本页墙自遮背景，无动态背景可停）。
+     */
     @Override
     public void setBackdropSuspended(boolean suspended) {
         backdropSuspended = suspended;
         if (!installed) return;
+        // 皮肤背景帧链
         for (BackdropViewBase v : backdrops()) {
             v.setPlaying(playing && !suspended);
             v.setHostResumed(bgHostResumed && !suspended);
         }
+        // 封面旋转：暂停即停；恢复仅播放态重拉（可见才启，对齐 exit/enter 链）
+        if (suspended) {
+            cover.stopRotation();
+            coverL.stopRotation();
+        } else if (playing) {
+            if (cover.getVisibility() == View.VISIBLE) cover.startRotation();
+            if (coverL.getVisibility() == View.VISIBLE) coverL.startRotation();
+        }
+        // 频谱动画：暂停停链；恢复不主动 restart（幂等，等数据帧唤醒）
+        boolean sp = playing && !suspended;
+        spectrum.setPlaying(sp);
+        spectrumL.setPlaying(sp);
+        spectrumRing.setPlaying(sp);
+        spectrumRingL.setPlaying(sp);
     }
 }

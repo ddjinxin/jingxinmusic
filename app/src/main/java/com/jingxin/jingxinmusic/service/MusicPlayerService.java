@@ -1375,7 +1375,7 @@ public class MusicPlayerService extends Service {
                 source, songmid, quality,
                 song.title, song.artist, song.album, song.lxHash,
                 song.duration > 0 ? song.duration / 1000 : 0, // 洛雪口径：秒
-                (url, error) -> {
+                (url, lyric, error) -> {
                     if (isLxRequestStale(seq, song)) {
                         Log.d(TAG, "洛雪回调过期（已切歌），丢弃: " + song.title);
                         return;
@@ -1383,6 +1383,7 @@ public class MusicPlayerService extends Service {
                     if (url != null) {
                         com.jingxin.jingxinmusic.lx.LxUrlCache.put(cacheKey, url);
                         com.jingxin.jingxinmusic.lx.LxScriptRuntime.getInstance(this).scheduleIdleDestroy();
+                        saveLxLyric(song, lyric); // 插件随直链附的词优先落本地，LyricFetcher 本地命中即可跳过在线搜索
                         biliFetching = false;
                         startCloudPlayback(song, url, position, java.util.Collections.emptyMap());
                     } else {
@@ -1396,6 +1397,26 @@ public class MusicPlayerService extends Service {
     private String lxCacheKey(String source, String songmid, String quality) {
         String script = com.jingxin.jingxinmusic.lx.LxScriptStore.get(this).getActive();
         return (script == null ? "" : script) + "|" + source + "|" + songmid + "|" + quality;
+    }
+
+    /**
+     * 插件歌词落盘：saveLxLyricIfPresent 的实现体。
+     * 插件随直链附带的歌词（LRC 文本）写入本地歌词缓存目录，文件名与 LyricFetcher 查找规则一致
+     * （sanitizeFileName(标题)，无歌手段——同本地缓存第 1/2 级检索口径）；不覆盖已有文件（在线结果不回填，插件词只在首次落盘）。
+     * 已有词/插件未附带/写入失败都静默略过，不影响播放主链。
+     */
+    private void saveLxLyric(Song song, String lyric) {
+        if (lyric == null || lyric.trim().isEmpty() || song.title == null) return;
+        try {
+            File lyricsDir = new File(getExternalFilesDir(null), "lyrics");
+            if (!lyricsDir.exists() && !lyricsDir.mkdirs()) return;
+            File lrc = new File(lyricsDir, FileUtil.sanitizeFileName(song.title) + ".lrc");
+            if (lrc.exists()) return; // 已有词（本地或在线缓存）不覆盖
+            FileUtil.writeFile(lrc, lyric);
+            Log.i(TAG, "洛雪插件歌词已落盘: " + song.title);
+        } catch (Exception e) {
+            Log.w(TAG, "洛雪插件歌词落盘失败: " + e.getMessage());
+        }
     }
 
     /**

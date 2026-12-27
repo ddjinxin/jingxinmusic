@@ -112,18 +112,23 @@ public class LyricEffectManager {
      */
     public boolean swapEffect(Effect effect) {
         if (!active || host == null || activePage == null || effect == currentEffect) return false;
+        // 兜底清扫：上一次 swap 的旧页 may 滞留树上（换页动画被 reparent/cancel 中断时
+        // withEndAction 不执行，旧页善后即失效）；tag 识别，与当前页无关
+        cleanOrphanPages();
         final LyricEffectPage old = activePage;
         final BackdropViewBase oldBackdrop = dynamicBackdrop;
         dynamicBackdrop = null;
         activePage = null;
+        // 善后前置同步执行（不挂在可被取消的动画回调上）：旧页淡出的只是当前帧静止画面，
+        // backdrop 帧链先停、壁纸先释放，动画只负责视觉淡出，被取消也不损失清理
+        if (oldBackdrop != null) {
+            oldBackdrop.setPlaying(false);
+            oldBackdrop.setHostResumed(false);
+        }
+        if (old.getWallpaperView() != null) old.getWallpaperView().release();
         old.animate().cancel();
         old.setOnClickListener(null);
         old.animate().alpha(0f).setDuration(FADE_MS).withEndAction(() -> {
-            if (old.getWallpaperView() != null) old.getWallpaperView().release();
-            if (oldBackdrop != null) {
-                oldBackdrop.setPlaying(false);
-                oldBackdrop.setHostResumed(false);
-            }
             if (old.getParent() == host) host.removeView(old);
         }).start();
         activatePage(effect);
