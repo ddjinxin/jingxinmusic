@@ -301,7 +301,9 @@ public final class SpectrumEngine {
                             public void onFftDataCapture(Visualizer vv, byte[] fft, int samplingRate) {
                                 dispatchFft(fft);
                             }
-                        }, Visualizer.getMaxCaptureRate(), true, true);
+                        // 60fps 封顶：按最大捕获率注册时回调可高达数百Hz，显示端最多60fps，
+                        // 超额回调只白耗CPU/功耗（部分平台按请求速率调度回调线程）
+                        }, Math.min(Visualizer.getMaxCaptureRate(), 60000), true, true);
                         v.setEnabled(sinkPlaying);
                         ok = true;
                     } catch (Throwable e) {

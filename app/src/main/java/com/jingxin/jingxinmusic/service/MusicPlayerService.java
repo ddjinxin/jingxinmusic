@@ -57,6 +57,7 @@ import com.jingxin.jingxinmusic.util.SoftwareEqProcessor;
 import com.jingxin.jingxinmusic.util.WebDavCacheManager;
 
 import java.util.HashMap;
+import java.util.Map;
 
 import okhttp3.OkHttpClient;
 
@@ -191,8 +192,27 @@ public class MusicPlayerService extends Service {
     // 避免每秒强刷触发 onMetadataChanged 打断乐酷桌面等外部应用的封面旋转动画
     private String lastMetadataKey = null;
 
+    // 当前歌封面落盘指纹（事件驱动维护：切歌/封面写入/5秒保存节拍时刷新），
+    // 1 秒定时器不再每秒 File.exists+File.stat（3 次 syscall）
+    private String coverFingerprintForSong = "";
+
+    // fallback（MediaPlayer）状态下 isPlaying/getCurrentPosition 是跨进程 Binder 调用，
+    // 主线程每秒调用有卡顿风险，挪到此单线程执行
+    private final ExecutorService positionExecutor = Executors.newSingleThreadExecutor();
+
     // Service 自己的封面加载线程池（PlayerActivity 不在前台时保证封面也能加载）
     private ExecutorService coverExecutor;
+
+    // 歌词公共目录同步结果缓存（key=文件名|歌手）：单曲循环/切回旧歌时跳过重复磁盘IO。
+    // 公共目录文件落盘后长期存在，会话内首次同步成功即可复用
+    private final Map<String, Boolean> lyricSyncCache = new ConcurrentHashMap<>();
+
+    // MediaSession 封面位图缓存（key=封面文件名|长度|mtime）：主线程只读缓存不再解码，
+    // 封面重新落盘（指纹变化）时才后台重解码，解码完成后重推 MediaSession
+    private Bitmap sessionCoverBitmap;
+    private String sessionCoverKey;
+    // 已在后台解码中/解码失败过的指纹（防事件重推造成重复解码任务；新指纹=新条目）
+    private final Set<String> coverDecodeTried = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     // 播放时歌手兑底提取线程 + 会话内已尝试路径（防重复打开文件）
     private ExecutorService artistResolveExecutor;
@@ -684,6 +704,9 @@ public class MusicPlayerService extends Service {
             artistResolveExecutor.shutdownNow();
             artistResolveExecutor = null;
         }
+        try {
+            positionExecutor.shutdownNow();
+        } catch (Exception ignored) {}
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(Service.STOP_FOREGROUND_REMOVE);
         } else {
@@ -1245,11 +1268,8 @@ public class MusicPlayerService extends Service {
 
             exoPlayer.stop();
 
-            // 电台流多为 http/https 明文，用 OkHttpDataSource（默认 UA）裸播即可
-            OkHttpClient radioClient = new OkHttpClient.Builder()
-                    .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
-                    .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-                    .build();
+            // 电台流多为 http/https 明文，用 OkHttpDataSource（默认 UA）裸播即可（共享连接池，见 sharedPlayClient）
+            OkHttpClient radioClient = sharedPlayClient();
             OkHttpDataSource.Factory radioFactory = new OkHttpDataSource.Factory(radioClient)
                     .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
 
@@ -1407,16 +1427,20 @@ public class MusicPlayerService extends Service {
      */
     private void saveLxLyric(Song song, String lyric) {
         if (lyric == null || lyric.trim().isEmpty() || song.title == null) return;
-        try {
-            File lyricsDir = new File(getExternalFilesDir(null), "lyrics");
-            if (!lyricsDir.exists() && !lyricsDir.mkdirs()) return;
-            File lrc = new File(lyricsDir, FileUtil.sanitizeFileName(song.title) + ".lrc");
-            if (lrc.exists()) return; // 已有词（本地或在线缓存）不覆盖
-            FileUtil.writeFile(lrc, lyric);
-            Log.i(TAG, "洛雪插件歌词已落盘: " + song.title);
-        } catch (Exception e) {
-            Log.w(TAG, "洛雪插件歌词落盘失败: " + e.getMessage());
-        }
+        // 洛雪回调在主线程，落盘移入线程池；回调线程立即继续 startCloudPlayback 不被磁盘写阻塞
+        if (coverExecutor == null) return;
+        coverExecutor.execute(() -> {
+            try {
+                File lyricsDir = new File(getExternalFilesDir(null), "lyrics");
+                if (!lyricsDir.exists() && !lyricsDir.mkdirs()) return;
+                File lrc = new File(lyricsDir, FileUtil.sanitizeFileName(song.title) + ".lrc");
+                if (lrc.exists()) return; // 已有词（本地或在线缓存）不覆盖
+                FileUtil.writeFile(lrc, lyric);
+                Log.i(TAG, "洛雪插件歌词已落盘: " + song.title);
+            } catch (Exception e) {
+                Log.w(TAG, "洛雪插件歌词落盘失败: " + e.getMessage());
+            }
+        });
     }
 
     /**
@@ -1489,7 +1513,7 @@ public class MusicPlayerService extends Service {
             if (audioEffectManager != null) audioEffectManager.setFallbackMode(false);
             exoPlayer.stop();
 
-            OkHttpClient cloudClient = new OkHttpClient.Builder().build();
+            OkHttpClient cloudClient = sharedPlayClient();
             OkHttpDataSource.Factory cloudFactory = new OkHttpDataSource.Factory(cloudClient)
                     .setDefaultRequestProperties(headers != null ? headers
                             : new java.util.HashMap<String, String>());
@@ -1592,8 +1616,8 @@ public class MusicPlayerService extends Service {
 
             BiliConfig config = new BiliConfig(this);
 
-            // 构建带B站认证头的OkHttpDataSource，创建MediaSource
-            OkHttpClient biliClient = new OkHttpClient.Builder().build();
+            // 构建带B站认证头的OkHttpDataSource，创建MediaSource（共享连接池，见 sharedPlayClient）
+            OkHttpClient biliClient = sharedPlayClient();
             OkHttpDataSource.Factory biliDataSourceFactory = new OkHttpDataSource.Factory(biliClient)
                     .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
                     .setDefaultRequestProperties(new HashMap<String, String>() {{
@@ -2012,12 +2036,22 @@ public class MusicPlayerService extends Service {
         if (currentSong == null) return null;
         String artist = Song.displayArtist(currentSong.artist);
         String coverName = com.jingxin.jingxinmusic.model.Song.toFileName(currentSong.title, currentSong.artist) + ".jpg";
-        File cacheCoverFile = new File(com.jingxin.jingxinmusic.util.CoverLoader.getCoverDir(this), coverName);
-        String coverFingerprint = (cacheCoverFile.exists() && cacheCoverFile.length() > 0)
-                ? cacheCoverFile.length() + "@" + cacheCoverFile.lastModified() : "";
+        // 封面指纹走事件驱动缓存值（切歌/封面写入/5秒节拍刷新），此处不再每秒 File.stat
         return currentSong.id + "|" + currentSong.title + "|" + artist + "|" + currentSong.album
-                + "|" + currentSong.duration + "|" + coverName + "|" + coverFingerprint
+                + "|" + currentSong.duration + "|" + coverName + "|" + coverFingerprintForSong
                 + "|" + (currentSong.albumArt != null ? currentSong.albumArt : "");
+    }
+
+    /** 刷新当前歌封面落盘指纹（事件驱动：切歌、封面写入后、5 秒保存节拍时调用） */
+    private void refreshCoverFingerprint() {
+        Song song = getCurrentSong();
+        if (song == null || song.title == null) {
+            coverFingerprintForSong = "";
+            return;
+        }
+        String coverName = com.jingxin.jingxinmusic.model.Song.toFileName(song.title, song.artist) + ".jpg";
+        File f = new File(com.jingxin.jingxinmusic.util.CoverLoader.getCoverDir(this), coverName);
+        coverFingerprintForSong = (f.exists() && f.length() > 0) ? f.length() + "@" + f.lastModified() : "";
     }
 
     /**
@@ -2067,17 +2101,40 @@ public class MusicPlayerService extends Service {
         String coverName = com.jingxin.jingxinmusic.model.Song.toFileName(currentSong.title, currentSong.artist) + ".jpg";
         File cacheCoverFile = new File(com.jingxin.jingxinmusic.util.CoverLoader.getCoverDir(this), coverName);
         if (cacheCoverFile.exists() && cacheCoverFile.length() > 0) {
-            Bitmap coverBitmap = com.jingxin.jingxinmusic.util.BitmapUtil.decodeSampledFromFile(cacheCoverFile.getAbsolutePath(), 200, 200);
-            if (coverBitmap != null) {
-                builder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, coverBitmap);
-                builder.putBitmap(MediaMetadataCompat.METADATA_KEY_ART, coverBitmap);
-                builder.putBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON, coverBitmap);
+            // 位图解码是磁盘读+大对象分配，移出主线程：命中缓存直接复用，
+            // 未命中后台解码（去重防重入），完成后重推 MediaSession 让外部应用拿到封面
+            String coverKey = coverName + "|" + cacheCoverFile.length() + "@" + cacheCoverFile.lastModified();
+            if (coverKey.equals(sessionCoverKey) && sessionCoverBitmap != null) {
+                builder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, sessionCoverBitmap);
+                builder.putBitmap(MediaMetadataCompat.METADATA_KEY_ART, sessionCoverBitmap);
+                builder.putBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON, sessionCoverBitmap);
+            } else {
+                requestSessionCover(currentSong, cacheCoverFile, coverKey);
             }
         } else if (currentSong.albumArt != null && !currentSong.albumArt.isEmpty()) {
             builder.putString(MediaMetadataCompat.METADATA_KEY_ALBUM_ART_URI, currentSong.albumArt);
             builder.putString(MediaMetadataCompat.METADATA_KEY_ART_URI, currentSong.albumArt);
         }
         return builder;
+    }
+
+    /**
+     * 后台解码 MediaSession 封面位图（指纹未命中缓存时），完成后回主线程缓存并重推
+     * metadata。coverDecodeTried 按“指纹”去重，避免切歌/歌词就绪等多个事件路径重复解码。
+     */
+    private void requestSessionCover(Song song, File coverFile, String coverKey) {
+        if (coverExecutor == null || !coverDecodeTried.add(coverKey)) return;
+        coverExecutor.execute(() -> {
+            Bitmap bmp = com.jingxin.jingxinmusic.util.BitmapUtil.decodeSampledFromFile(
+                    coverFile.getAbsolutePath(), 200, 200);
+            if (bmp == null) return; // 解码失败：本次会话该指纹不再重试
+            handler.post(() -> {
+                sessionCoverBitmap = bmp;
+                sessionCoverKey = coverKey;
+                // 仍歌同一首时重推，让外部应用拿到带封面的 metadata
+                if (!isSongStale(song)) doUpdateMediaSessionMetadata();
+            });
+        });
     }
 
     private void doUpdateMediaSessionMetadata() {
@@ -2103,6 +2160,39 @@ public class MusicPlayerService extends Service {
     }
 
     /**
+     * 兑底模式专用：isPlaying/进度均为 MediaPlayer→AudioFlinger 跨进程调用，
+     * 非 fallback 下全部在 positionExecutor 里读，回主线程只在仍同一首时 setPlaybackState。
+     */
+    private void pollFallbackPlaybackState(final boolean savePosTick) {
+        if (mediaSession == null || stateBuilder == null) return;
+        final Song cur = getCurrentSong();
+        positionExecutor.execute(() -> {
+            boolean playing;
+            long pos;
+            try {
+                playing = isPlaying();
+                pos = getCurrentPosition();
+            } catch (Exception e) {
+                return; // 下个节拍重试
+            }
+            handler.post(() -> {
+                if (mediaSession == null || stateBuilder == null) return;
+                if (getCurrentSong() != cur) return; // 已切歌：本轮作废
+                stateBuilder.setState(playing ? PlaybackStateCompat.STATE_PLAYING : PlaybackStateCompat.STATE_PAUSED,
+                        pos, 1.0f);
+                mediaSession.setPlaybackState(stateBuilder.build());
+                if (playing && savePosTick) {
+                    // 5 秒节拍持久化进度（非 1 秒，跨进程调用次数降至原来的 1/5）
+                    try {
+                        getSharedPreferences("last_played", MODE_PRIVATE).edit()
+                                .putLong("play_position", pos).apply();
+                    } catch (Exception ignored) {}
+                }
+            });
+        });
+    }
+
+    /**
      * 启动定时器，每秒更新 MediaSession PlaybackState
      * 其他应用通过 MediaController.getPlaybackState() 获取实时播放进度
      * metadata 不再每秒强刷：内容指纹去重后同一首歌不会重复 setMetadata，
@@ -2114,20 +2204,28 @@ public class MusicPlayerService extends Service {
             long lastSaveTime = 0;
             @Override
             public void run() {
-                if (isPlaying()) {
+                long now = System.currentTimeMillis();
+                boolean refreshTick = now - lastSaveTime > 5000;
+                if (refreshTick) {
+                    lastSaveTime = now;
+                    // 封面指纹事件驱动维护：5 秒节拍刷新一次，1 秒 tick 免 stat
+                    refreshCoverFingerprint();
+                }
+                if (isFallbackMode) {
+                    // 兑底模式：状态/进度读取全部下放子线程（MediaPlayer→AudioFlinger 跨进程）
+                    pollFallbackPlaybackState(refreshTick);
+                } else if (isPlaying()) {
                     updateMediaSessionPlaybackState();
                     // 定时器秒刷用去重版本：内容未变化跳过，避免每秒触发 onMetadataChanged 打断外部应用动画
                     if (!deferMediaSessionUpdate) {
                         doUpdateMediaSessionMetadataIfChanged();
                     }
                     // 每5秒周期性保存播放进度，确保退出时进度不丢失
-                    long now = System.currentTimeMillis();
-                    if (now - lastSaveTime > 5000) {
+                    if (refreshTick) {
                         savePlaybackPosition();
-                        lastSaveTime = now;
                     }
-                    handler.postDelayed(this, PLAYBACK_STATE_UPDATE_INTERVAL);
                 }
+                handler.postDelayed(this, PLAYBACK_STATE_UPDATE_INTERVAL);
             }
         };
         handler.post(playbackStateUpdater);
@@ -2143,12 +2241,36 @@ public class MusicPlayerService extends Service {
     /**
      * 构建 DataSource.Factory：WebDAV URL 自动注入认证头 + 播放缓存
      */
+    /**
+     * 播放路径共享 OkHttp 客户端（电台/云盘/B站/兑底数据源）。
+     * 每 OkHttpClient 实例独享连接池与调度线程池：per-play 新建导致 TCP/TLS 无法跨歌复用
+     *（每次切歌重新握手，弱网多耗 200ms~2s），被弃实例的空闲线程还要等 GC 才回收。
+     * connect 10s / read 30s 兼容电台直播流的慢速网络（与原电台路径一致）。
+     */
+    private static volatile OkHttpClient sharedPlayClient;
+
+    private static OkHttpClient sharedPlayClient() {
+        OkHttpClient c = sharedPlayClient;
+        if (c == null) {
+            synchronized (MusicPlayerService.class) {
+                if (sharedPlayClient == null) {
+                    sharedPlayClient = new OkHttpClient.Builder()
+                            .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+                            .build();
+                }
+                c = sharedPlayClient;
+            }
+        }
+        return c;
+    }
+
     private DataSource.Factory buildDataSourceFactory() {
         // M2：鉴权按 URL 归属源注入（ResolvingDataSource），不再全局开关、不再需要重建播放器。
         // 未命中任何源的请求（B站流/电台/在线封面）原样放行——各源自行带头的 MediaSource 构造不变。
         WebDavCacheManager cacheManager = WebDavCacheManager.getInstance(this);
         DataSource.Factory httpDataSourceFactory = cacheManager.createCachedHttpDataSourceFactory(
-                new OkHttpClient.Builder().build(), this);
+                sharedPlayClient(), this);
         return new DefaultDataSource.Factory(this, httpDataSourceFactory);
     }
 
@@ -2212,9 +2334,8 @@ public class MusicPlayerService extends Service {
     }
 
     private void sendSongChangedBroadcast(Song song, int index) {
-        // 先同步本地缓存歌词到公共目录
-        String[] lyricPaths = syncLyricToPublicDir(song);
-
+        // 广播先发（包内定向，UI 更新不延迟）。原 lrc/krc 路径 extra 在进程内无消费方
+        //（外部应用收不到 setPackage 限定广播），随歌词同步异步化一并移除
         Intent intent = new Intent(ACTION_SONG_CHANGED);
         intent.putExtra(EXTRA_SONG_ID, song.id);
         intent.putExtra(EXTRA_SONG_TITLE, song.title);
@@ -2235,43 +2356,98 @@ public class MusicPlayerService extends Service {
         if (exoPlayer != null) {
             intent.putExtra(EXTRA_AUDIO_SESSION_ID, exoPlayer.getAudioSessionId());
         }
-        // 歌词文件路径
-        if (lyricPaths[0] != null) intent.putExtra(EXTRA_LRC_FILE_PATH, lyricPaths[0]);
-        if (lyricPaths[1] != null) intent.putExtra(EXTRA_KRC_FILE_PATH, lyricPaths[1]);
-
         // 始终立即发广播（PlayerActivity UI更新不延迟）
         intent.setPackage(getPackageName());
         sendBroadcast(intent);
 
-        if (lyricPaths[0] != null || lyricPaths[1] != null) {
-            // 本地有缓存，歌词已在公共目录，立即更新 MediaSession
+        // 歌词公共目录同步内部是磁盘IO（File.exists/MediaStore查询/KRC解密解析），
+        // 原先在主线程直呼，每次切歌/单曲循环都重做；整体移入 coverExecutor，
+        // 同步结果按歌缓存，回到主线程后再决定 MediaSession 即时更新还是延迟更新
+        ensureLyricSynced(song);
+
+        // Service 自己也加载封面（PlayerActivity 不在前台时保证封面也能加载到缓存）
+        ensureCoverCached(song);
+    }
+
+    /** 歌词公共目录同步的唯一入口（切歌链路）；缓存命中时免 IO */
+    private void ensureLyricSynced(Song song) {
+        if (song == null || song.title == null) return;
+        final String key = FileUtil.sanitizeFileName(song.title) + "|" + (song.artist == null ? "" : song.artist);
+        if (Boolean.TRUE.equals(lyricSyncCache.get(key))) {
+            // 会话内已同步过且公共目录有词：直接走即时更新分支（封面位图有缓存，无主线程IO）
+            handler.post(() -> {
+                if (isSongStale(song)) return;
+                applyLyricSynced(song, true);
+            });
+            return;
+        }
+        if (coverExecutor == null) {
+            // 服务生命周期边缘（onDestroy 后）：退回原同步路径，保功能不空转
+            String[] paths = syncLyricToPublicDir(song);
+            applyLyricSynced(song, paths[0] != null || paths[1] != null);
+            return;
+        }
+        coverExecutor.execute(() -> {
+            String[] lyricPaths = syncLyricToPublicDir(song);
+            boolean hasLyric = lyricPaths[0] != null || lyricPaths[1] != null;
+            if (hasLyric) lyricSyncCache.put(key, true);
+            handler.post(() -> {
+                if (isSongStale(song)) return; // 已切歌：新歌的同步链路各自处理
+                applyLyricSynced(song, hasLyric);
+            });
+        });
+    }
+
+    /** 切歌过期判定：与洛雪回调 isLxRequestStale 同型（比对当前歌） */
+    private boolean isSongStale(Song song) {
+        Song cur = getCurrentSong();
+        if (cur == null || song == null) return true;
+        return cur.filePath == null || song.filePath == null || !cur.filePath.equals(song.filePath);
+    }
+
+    /** 歌词同步完成后的 MediaSession 更新策略（原 sendSongChangedBroadcast 的 defer 分支） */
+    private void applyLyricSynced(Song song, boolean hasLyric) {
+        if (hasLyric) {
+            // 公共目录有词（本地缓存已同步），更新 MediaSession
             deferMediaSessionUpdate = false;
             doUpdateMediaSessionMetadata();
         } else {
             // 本地无缓存，延迟更新 MediaSession，等歌词下载完成（lyricAvailableReceiver 触发）
-            // 5秒兜底：歌词搜索失败时也要更新 MediaSession
+            // 5秒兑底：歌词搜索失败时也要更新 MediaSession
             deferMediaSessionUpdate = true;
-            // 无 UI 场景兜底：乐酷桌面等外部控制器切歌时，PlayerFragment/MiniFloatService 都可能在场缺席，
+            // 无 UI 场景兑底：乐酷桌面等外部控制器切歌时，PlayerFragment/MiniFloatService 都可能在场缺席，
             // 无人发歌词下载 → 公共目录永远无文件 → 外部歌词功能失效。Service 自己发起下载，
-            // 成功后 notifyLyricAvailable 广播会踢开 deferMediaSessionUpdate，与 UI 屈加载链路完全兼容；
+            // 成功后 notifyLyricAvailable 广播会踢开 deferMediaSessionUpdate，与 UI 届加载链路完全兼容；
             // UI 层同时下载也不会冲突（同名覆盖，幂等）
             ensureLyricDownloaded(song);
             if (mediaSessionFallback != null) handler.removeCallbacks(mediaSessionFallback);
             mediaSessionFallback = () -> {
                 if (deferMediaSessionUpdate) {
-                    syncLyricToPublicDir(song);
                     deferMediaSessionUpdate = false;
-                    // 强刷：5秒时尚未收到歌词就绪广播（下载可能仍在途或已写入）重推一次，
-                    // 若期间歌词已落盘乐酷重查即可命中；未落盘则退化为普通更新不影响。
-                    doUpdateMediaSessionMetadataForce();
+                    // 兑底时歌词可能已落盘，同步公共目录同样是磁盘IO，移出主线程后再强刷
+                    if (coverExecutor != null && !isSongStale(song)) {
+                        coverExecutor.execute(() -> {
+                            syncLyricToPublicDir(song);
+                            boolean stillCurrent;
+                            Song cur = getCurrentSong();
+                            stillCurrent = cur != null && song.filePath != null && cur.filePath != null
+                                    && cur.filePath.equals(song.filePath);
+                            boolean ok = stillCurrent;
+                            handler.post(() -> {
+                                if (ok) doUpdateMediaSessionMetadataForce();
+                            });
+                        });
+                    } else {
+                        // 强刷：5秒时尚未收到歌词就绪广播（下载可能仍在途或已写入）重推一次，
+                        // 若期间歌词已落盘乐酷重查即可命中；未落盘则退化为普通更新不影响。
+                        doUpdateMediaSessionMetadataForce();
+                    }
                 }
             };
             handler.postDelayed(mediaSessionFallback, 5000);
         }
-
-        // Service 自己也加载封面（PlayerActivity 不在前台时保证封面也能加载到缓存）
-        ensureCoverCached(song);
     }
+
 
     /**
      * 确保封面缓存文件存在：如果不存在则异步加载并保存到缓存目录
@@ -2282,7 +2458,12 @@ public class MusicPlayerService extends Service {
 
         String coverName = Song.toFileName(song.title, song.artist) + ".jpg";
         File cacheCoverFile = new File(com.jingxin.jingxinmusic.util.CoverLoader.getCoverDir(this), coverName);
-        if (cacheCoverFile.exists() && cacheCoverFile.length() > 0) return; // 已有缓存无需加载
+        if (cacheCoverFile.exists() && cacheCoverFile.length() > 0) {
+            // 顺手更新事件驱动的封面指纹（每歌一次 stat，代替原定时器每秒 stat）
+            coverFingerprintForSong = cacheCoverFile.length() + "@" + cacheCoverFile.lastModified();
+            return; // 已有缓存无需加载
+        }
+        coverFingerprintForSong = "";
 
         // CoverLoader.load 内部通过 executor 异步加载，回调在主线程
         boolean preferLocal = com.jingxin.jingxinmusic.fragment.SettingsFragment.isLocalCoverPriority(this);
@@ -2291,7 +2472,8 @@ public class MusicPlayerService extends Service {
                 new com.jingxin.jingxinmusic.util.CoverLoader.CoverCallback() {
                     @Override
                     public void onCoverLoaded(Bitmap bitmap) {
-                        // 封面已写入缓存文件，文件指纹已变化，指纹去重会正常触发 setMetadata
+                        // 封面已写入缓存文件，先刷新指纹再推送，指纹去重会正常触发 setMetadata
+                        if (!isSongStale(song)) refreshCoverFingerprint();
                         if (!deferMediaSessionUpdate) {
                             doUpdateMediaSessionMetadata();
                         }
@@ -2523,7 +2705,14 @@ public class MusicPlayerService extends Service {
     /**
      * 检查设备是否有支持 ALAC 的 MediaCodec 解码器
      */
+    // ALAC 解码器检测结果缓存：0=未检测 1=有 -1=无（设备能力恒定，进程内检测一次即可）
+    private static volatile int alacDecoderState = 0;
+
     private boolean hasAlacDecoder() {
+        // 结果恒定（设备能力），首次全量枚举后缓存：每个 m4a 开播都枚举全部编解码器太浪费
+        // 0=未检测 1=有 -1=无
+        if (alacDecoderState != 0) return alacDecoderState > 0;
+        boolean found = false;
         try {
             android.media.MediaCodecList codecList = new android.media.MediaCodecList(
                     android.media.MediaCodecList.ALL_CODECS);
@@ -2531,14 +2720,17 @@ public class MusicPlayerService extends Service {
                 if (info.isEncoder()) continue;
                 for (String type : info.getSupportedTypes()) {
                     if ("audio/alac".equals(type)) {
-                        return true;
+                        found = true;
+                        break;
                     }
                 }
+                if (found) break;
             }
         } catch (Exception e) {
             Log.w(TAG, "检测ALAC解码器失败: " + e.getMessage());
         }
-        return false;
+        alacDecoderState = found ? 1 : -1;
+        return found;
     }
 
     /**
@@ -2718,13 +2910,12 @@ public class MusicPlayerService extends Service {
     }
 
     /**
-     * 后台线程记录播放历史
+     * 记录播放历史：走 HistoryManager 的合并写（单写线程+500ms 窗口），
+     * 快速连切不再每首开线程做全量读改写
      */
     private void logPlayHistory(Song song) {
-        new Thread(() -> {
-            File historyDir = new File(getExternalFilesDir(null), "history");
-            HistoryManager.addHistory(historyDir, song);
-        }, "HistoryLogger").start();
+        File historyDir = new File(getExternalFilesDir(null), "history");
+        HistoryManager.addHistoryAsync(historyDir, song);
     }
 
     /**
