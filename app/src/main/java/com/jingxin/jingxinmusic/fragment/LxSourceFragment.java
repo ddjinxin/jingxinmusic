@@ -1,6 +1,5 @@
 package com.jingxin.jingxinmusic.fragment;
 
-import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -35,12 +34,11 @@ import java.util.List;
  */
 public class LxSourceFragment extends BaseFloatFragment {
 
-    private static final int REQ_IMPORT = 0x1e01;
-
     private boolean isNightMode;
     private View rootView;
     private LinearLayout layoutScripts;
     private TextView tvEmpty;
+    private com.jingxin.jingxinmusic.view.FilePickerView importPicker; // 脚本导入文件叠层（车机无 DocumentsUI，统一应用内选择器）
 
     @Nullable
     @Override
@@ -73,18 +71,19 @@ public class LxSourceFragment extends BaseFloatFragment {
             refreshQualityButtons(q320, q128, "128k");
         });
 
-        // 导入脚本
+        // 导入脚本：应用内文件浏览器叠层（同壁纸选择方案）——不依赖系统
+        // DocumentsUI，车机精简 ROM（No Activity found to handle OPEN_DOCUMENT）也能用
         Button btnImport = rootView.findViewById(R.id.btn_import_script);
         btnImport.setOnClickListener(v -> {
-            try {
-                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                i.addCategory(Intent.CATEGORY_OPENABLE);
-                i.setType("*/*");
-                startActivityForResult(i, REQ_IMPORT);
-            } catch (Exception e) {
-                Toast.makeText(requireContext(), "无法打开文件选择器: " + e.getMessage(),
-                        Toast.LENGTH_SHORT).show();
-            }
+            if (importPicker != null) return; // 已打开
+            final java.io.File[] startHint = { null };
+            importPicker = new com.jingxin.jingxinmusic.view.FilePickerView(
+                    requireContext(), new String[]{".js", ".json"}, false,
+                    picked -> handlePickedScript(picked));
+            importPicker.setLayoutParams(new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            ((ViewGroup) rootView).addView(importPicker);
+            importPicker.bringToFront();
         });
 
         registerThemeReceiver();
@@ -102,6 +101,10 @@ public class LxSourceFragment extends BaseFloatFragment {
     @Override
     public void onDestroyView() {
         super.onDestroyView();
+        if (importPicker != null) {
+            importPicker.close();
+            importPicker = null;
+        }
         unregisterThemeReceiver();
     }
 
@@ -113,14 +116,13 @@ public class LxSourceFragment extends BaseFloatFragment {
         rebuildList();
     }
 
-    @Override
-    public void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
-        if (requestCode != REQ_IMPORT) return;
-        Uri uri = data != null ? data.getData() : null;
-        if (uri == null) return;
-        String hintName = queryDisplayName(uri);
+    /** 文件选择叠层选中脚本后的导入链路（同原 onActivityResult） */
+    private void handlePickedScript(java.io.File picked) {
+        importPicker = null; // 选完已自动关层
+        String hintName = picked.getName();
         // 子线程不能碰 requireContext()：先取 application context，避免导入后立即退出页面时线程崩
         final android.content.Context appCtx = requireContext().getApplicationContext();
+        final Uri uri = Uri.fromFile(picked);
         new Thread(() -> {
             final String err = LxScriptStore.get(appCtx)
                     .saveFromStream(appCtx, uri, hintName);
@@ -300,23 +302,6 @@ public class LxSourceFragment extends BaseFloatFragment {
         q320.setTextColor(0xFFFFFFFF);
         q128.setBackgroundColor(!is320 ? 0xFF4CAF50 : 0xFF666666);
         q128.setTextColor(0xFFFFFFFF);
-    }
-
-    private String queryDisplayName(Uri uri) {
-        try {
-            android.database.Cursor c = requireContext().getContentResolver()
-                    .query(uri, null, null, null, null);
-            if (c != null) {
-                try {
-                    int idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
-                    if (idx >= 0 && c.moveToFirst()) return c.getString(idx);
-                } finally {
-                    c.close();
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return "script_" + System.currentTimeMillis() + ".js";
     }
 
     private void applyTheme() {

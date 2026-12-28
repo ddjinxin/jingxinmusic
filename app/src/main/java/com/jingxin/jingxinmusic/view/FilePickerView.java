@@ -48,19 +48,53 @@ public class FilePickerView extends FrameLayout {
     /** 选完壁纸回调（已复制+已启用壁纸模式） */
     public interface OnWallpaperPicked { void onPicked(String fileName); }
 
+    /** 通用选文件回调：返回选中的文件（选完自动关层） */
+    public interface OnFilePicked { void onPicked(File file); }
+
     private GridView gridView;
     private TextView pathText;
     private ExecutorService thumbnailExecutor;
     private Handler mainHandler;
     private File currentDir;
     private FileAdapter adapter;
-    private final OnWallpaperPicked pickedListener;
+    private final String[] extFilter;      // 可选文件扩展名（含点，如 ".js"）
+    private final boolean wantThumbs;      // 是否加载缩略图（壁纸开/脚本关）
+    private final OnFilePicked pickedListener;
 
+    /** 壁纸专用：选中即复制为壁纸并自动启用壁纸模式 */
     public FilePickerView(Context context, OnWallpaperPicked listener) {
+        this(context, allWallpaperExts(), true, file -> {
+            boolean ok = EffectWallpaperStore.copy(context, file.getAbsolutePath());
+            if (ok) EffectWallpaperStore.setMode(context, true);
+            Toast.makeText(context, ok
+                    ? "已设置为动效壁纸：" + file.getName()
+                    : "该文件类型不支持", Toast.LENGTH_SHORT).show();
+            if (ok && listener != null) listener.onPicked(file.getName());
+        });
+    }
+
+    /**
+     * 通用文件选择叠层（应用内文件浏览器，不依赖系统 DocumentsUI——
+     * 车机精简 ROM 无文档选择器时的统一方案）。
+     * @param exts 可选扩展名，含点，如 {".js", ".json"}；null = 不过滤任何文件
+     * @param thumbs 是否加载媒体缩略图（图片/视频开，其余场景用文件图标）
+     */
+    public FilePickerView(Context context, String[] exts, boolean thumbs, OnFilePicked listener) {
         super(context);
+        this.extFilter = exts;
+        this.wantThumbs = thumbs;
         this.pickedListener = listener;
         LayoutInflater.from(context).inflate(R.layout.activity_file_picker, this, true);
         init();
+    }
+
+    private static String[] allWallpaperExts() {
+        String[] img = EffectWallpaperStore.IMAGE_EXTS;
+        String[] vid = EffectWallpaperStore.VIDEO_EXTS;
+        String[] all = new String[img.length + vid.length];
+        System.arraycopy(img, 0, all, 0, img.length);
+        System.arraycopy(vid, 0, all, img.length, vid.length);
+        return all;
     }
 
     private void init() {
@@ -71,6 +105,8 @@ public class FilePickerView extends FrameLayout {
         btnBack.setImageBitmap(createBackIcon());
         pathText = findViewById(R.id.tv_path);
         gridView = findViewById(R.id.grid_files);
+        // 列表模式：单列行布局（GridView 单列即 ListView 效果），文件名全宽展示
+        if (!wantThumbs) gridView.setNumColumns(1);
 
         // 乐酷 findDownloadDir 同款（车机多存储兼容）
         File startDir = findStartDir();
@@ -92,14 +128,8 @@ public class FilePickerView extends FrameLayout {
                 currentDir = item.file;
                 loadFiles();
             } else {
-                // 选中即复制为壁纸（覆盖旧文件）并自动切到壁纸模式
-                boolean ok = EffectWallpaperStore.copy(getContext(), item.file.getAbsolutePath());
-                if (ok) EffectWallpaperStore.setMode(getContext(), true);
-                Toast.makeText(getContext(), ok
-                        ? "已设置为动效壁纸：" + item.file.getName()
-                        : "该文件类型不支持", Toast.LENGTH_SHORT).show();
-                if (ok && pickedListener != null) pickedListener.onPicked(item.file.getName());
                 close();
+                if (pickedListener != null) pickedListener.onPicked(item.file);
             }
         });
 
@@ -156,7 +186,7 @@ public class FilePickerView extends FrameLayout {
             for (File f : files) {
                 if (f.isHidden()) continue;
                 if (f.isDirectory()) dirs.add(f);
-                else if (EffectWallpaperStore.getSupportedExt(f.getName()) != null) mediaFiles.add(f);
+                else if (hasAllowedExt(f.getName())) mediaFiles.add(f);
             }
             Collections.sort(dirs, (a, b) -> a.getName().toLowerCase().compareTo(b.getName().toLowerCase()));
             Collections.sort(mediaFiles, (a, b) -> a.getName().toLowerCase().compareTo(b.getName().toLowerCase()));
@@ -166,6 +196,16 @@ public class FilePickerView extends FrameLayout {
 
         adapter = new FileAdapter(items);
         gridView.setAdapter(adapter);
+    }
+
+    /** 按构造传入的扩展名过滤；null = 不限 */
+    private boolean hasAllowedExt(String name) {
+        if (extFilter == null) return true;
+        String lower = name.toLowerCase();
+        for (String ext : extFilter) {
+            if (lower.endsWith(ext)) return true;
+        }
+        return false;
     }
 
     private boolean isVideoFile(File f) {
@@ -203,11 +243,13 @@ public class FilePickerView extends FrameLayout {
         private final List<FileItem> items;
         private final LayoutInflater inflater;
         private final Bitmap folderIcon;
+        private final Bitmap fileIcon;
 
         FileAdapter(List<FileItem> items) {
             this.items = items;
             this.inflater = LayoutInflater.from(getContext());
             this.folderIcon = createFolderIcon();
+            this.fileIcon = wantThumbs ? null : createFileIcon();
         }
 
         @Override public int getCount() { return items.size(); }
@@ -216,8 +258,12 @@ public class FilePickerView extends FrameLayout {
 
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
+            // 列表模式（无缩略图）用全宽行布局，文件名占满整行；
+            // 缩略图网格模式沿用原 item_file_picker（壁纸场景，乐酷同款）
             if (convertView == null) {
-                convertView = inflater.inflate(R.layout.item_file_picker, parent, false);
+                convertView = inflater.inflate(
+                        wantThumbs ? R.layout.item_file_picker : R.layout.item_file_list,
+                        parent, false);
             }
 
             FileItem item = items.get(position);
@@ -232,7 +278,7 @@ public class FilePickerView extends FrameLayout {
                 imageView.setBackgroundColor(0xFF1A1A2E);
                 imageView.setImageBitmap(folderIcon);
             } else {
-                if (isVideoFile(item.file)) {
+                if (wantThumbs && isVideoFile(item.file)) {
                     badge.setVisibility(View.VISIBLE);
                     badge.setText("视频");
                 } else {
@@ -241,10 +287,14 @@ public class FilePickerView extends FrameLayout {
 
                 final String path = item.file.getAbsolutePath();
                 imageView.setTag(path);
-                imageView.setBackgroundColor(0xFF2A2A4A);
+                imageView.setBackgroundColor(wantThumbs ? 0xFF2A2A4A : 0x00000000);
                 imageView.setImageBitmap(null);
 
-                if (thumbnailExecutor != null) {
+                if (!wantThumbs) {
+                    // 列表模式（脚本等）：固定文件图标，免解码开销
+                    imageView.setBackgroundColor(0x00000000);
+                    imageView.setImageBitmap(fileIcon);
+                } else if (thumbnailExecutor != null) {
                     thumbnailExecutor.execute(() -> {
                         Bitmap thumb = loadThumbnail(item.file);
                         if (thumb != null && path.equals(imageView.getTag())) {
@@ -327,6 +377,35 @@ public class FilePickerView extends FrameLayout {
 
         paint.setStrokeWidth(4);
         canvas.drawLine(32, 44, 68, 44, paint);
+        return bmp;
+    }
+
+    /** 通用文件图标（脚本等无缩略图场景，科幻风格同系） */
+    private Bitmap createFileIcon() {
+        int size = 60;
+        Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bmp);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        paint.setColor(0xFF2A4A6A);
+        paint.setStyle(Paint.Style.FILL);
+        RectF body = new RectF(14, 10, 46, 50);
+        canvas.drawRoundRect(body, 4, 4, paint);
+        Path fold = new Path(); // 折角
+        fold.moveTo(34, 10);
+        fold.lineTo(46, 22);
+        fold.lineTo(34, 22);
+        fold.close();
+        canvas.drawPath(fold, paint);
+
+        paint.setColor(0xFF00D4E8);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(1.5f);
+        canvas.drawRoundRect(body, 4, 4, paint);
+        paint.setStrokeWidth(1.2f);
+        canvas.drawLine(20, 30, 40, 30, paint);
+        canvas.drawLine(20, 37, 40, 37, paint);
+        canvas.drawLine(20, 44, 34, 44, paint);
         return bmp;
     }
 
