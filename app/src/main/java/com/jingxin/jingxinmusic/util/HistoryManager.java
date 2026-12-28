@@ -22,6 +22,80 @@ public class HistoryManager {
     private static final String TAG = "HistoryManager";
     private static final int MAX_HISTORY = 200; // 最多保存200条
 
+    // ===== 合并写 =====
+    // 旧实现每切一首歌 new 一个线程做 读全量→去重→写全量（快速连切10首=10线程10次全量IO）。
+    // 现：单线程写入 + 500ms 合并窗口，连续记录合并成一次 读-插-写 落盘
+    private static final java.util.concurrent.ExecutorService WRITER =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "HistoryWriter");
+                t.setDaemon(true);
+                return t;
+            });
+    private static final java.util.ArrayDeque<Object[]> PENDING = new java.util.ArrayDeque<>();
+    private static final Object WRITE_LOCK = new Object();
+    private static boolean flushScheduled = false;
+
+    /**
+     * 异步记录播放历史（合并写，调用线程零阻塞）
+     */
+    public static void addHistoryAsync(final File historyDir, final Song song) {
+        if (song == null || song.title == null) return;
+        synchronized (WRITE_LOCK) {
+            // 同一首歌重复触发（单曲循环）只保留一条
+            java.util.Iterator<Object[]> it = PENDING.iterator();
+            while (it.hasNext()) {
+                Song s = (Song) it.next()[1];
+                if (song.title.equals(s.title)
+                        && (song.artist == null ? s.artist == null : song.artist.equals(s.artist))) {
+                    it.remove();
+                }
+            }
+            PENDING.addLast(new Object[]{historyDir, song});
+            if (flushScheduled) return;
+            flushScheduled = true;
+        }
+        WRITER.execute(() -> {
+            // 合并窗口：500ms 内的连续切歌一起落盘
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            java.util.List<Object[]> batch;
+            synchronized (WRITE_LOCK) {
+                batch = new java.util.ArrayList<>(PENDING);
+                PENDING.clear();
+                flushScheduled = false;
+            }
+            if (batch.isEmpty()) return;
+            try {
+                File dir = (File) batch.get(0)[0];
+                List<HistoryItem> list = loadHistory(dir);
+                for (Object[] entry : batch) {
+                    insertHistoryFront(list, (Song) entry[1]);
+                }
+                saveHistory(dir, list);
+            } catch (Exception e) {
+                Log.e(TAG, "合并写历史失败: " + e.getMessage());
+            }
+        });
+    }
+
+    /** 去重插入到表头（与原 addHistory 的去重口径一致） */
+    private static void insertHistoryFront(List<HistoryItem> list, Song song) {
+        for (int i = list.size() - 1; i >= 0; i--) {
+            HistoryItem item = list.get(i);
+            if (item.song.title != null && item.song.title.equals(song.title) &&
+                (item.song.artist == null || item.song.artist.equals(song.artist))) {
+                list.remove(i);
+            }
+        }
+        list.add(0, new HistoryItem(song));
+        while (list.size() > MAX_HISTORY) {
+            list.remove(list.size() - 1);
+        }
+    }
+
     /**
      * 历史记录项
      */
