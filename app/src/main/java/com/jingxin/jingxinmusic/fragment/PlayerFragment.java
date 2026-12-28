@@ -351,9 +351,10 @@ public class PlayerFragment extends BaseFloatFragment {
                 // 不强制 showControls：控制区/左侧六键面板已隐藏时保持隐藏，
                 // 否则每切一首歌左侧面板都会展开动画"弹"一次（用户反馈反复出现）；唤出仍由点屏机制负责
                 if (controlsHideEnabled) resetControlsHideTimer();
-                // 切歌时重建频谱（sessionId 可能变化，如 ExoPlayer 重建或 MediaPlayer 兜底）
+                // 切歌续跑频谱（sessionId 可能变化，如 ExoPlayer 重建或 MediaPlayer 兜底）
+                // 只 start：session 变了引擎自己比对并错峰重建。不能先 release —— 每首歌都
+                // 重建 Visualizer 等于每首歌踩一次 8.1 采集线程 release UAF（CFI SIGABRT）
                 if (com.jingxin.jingxinmusic.floatwindow.LecoFloatManager.getInstance().isFloating() || (isSpectrumStartable() && bound && playerBinder != null)) {
-                    stopSpectrum();
                     startSpectrumWithPermission();
                 }
             } else if (MusicPlayerService.ACTION_PLAY_STATE_CHANGED.equals(action)) {

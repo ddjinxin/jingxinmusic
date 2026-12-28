@@ -55,7 +55,7 @@ public final class SpectrumEngine {
 
     private static final int SPECTRUM_RETRY_INTERVAL = 300; // ms
     private static final int SPECTRUM_MAX_RETRIES = 10;     // 共 3 秒
-    private static final long DELAYED_RELEASE_MS = 300;      // native CaptureThread 退出等待
+    private static final long DELAYED_RELEASE_MS = 600;      // native CaptureThread 退出等待（8.1 上回调可能被 app 锁阻塞，300ms 不够）
     private static final int SAMPLE_RATE = 8000;
 
     private static volatile SpectrumEngine sInstance;
@@ -69,7 +69,7 @@ public final class SpectrumEngine {
     private boolean wantMicFallback = false;
     private Context appContext;
     private SessionIdProvider sessionIdProvider;
-    private FrameSink sink;
+    private volatile FrameSink sink;
     private String owner;
     private int generation = 0;      // 代际令牌：重新 request 后旧重试/旧线程自动失效
     private int retryCount = 0;
@@ -308,7 +308,7 @@ public final class SpectrumEngine {
                         ok = true;
                     } catch (Throwable e) {
                         if (v != null) {
-                            try { v.release(); } catch (Throwable ignored) {}
+                            safeRelease(v);
                             v = null;
                         }
                     }
@@ -316,12 +316,7 @@ public final class SpectrumEngine {
                     final boolean fok = ok;
                     synchronized (SpectrumEngine.this) {
                         if (generation != myGen) { // 已被新请求顶替：直接丢弃本次构造结果
-                            if (fv != null) {
-                                final Visualizer dv = fv;
-                                mainHandler.postDelayed(() -> {
-                                    try { dv.release(); } catch (Throwable ignored) {}
-                                }, DELAYED_RELEASE_MS);
-                            }
+                            if (fv != null) safeRelease(fv);
                             return;
                         }
                         retryInProgress = false;
@@ -406,10 +401,11 @@ public final class SpectrumEngine {
         }
     }
 
-    /** FFT → 各消费者双缓冲提取 → 分发（Visualizer 捕捉线程调用） */
+    /** FFT → 各消费者双缓冲提取 → 分发（Visualizer 捕捉线程调用）
+     *  不取引擎锁：采集线程一旦被主线程 teardown/request 的锁挡住，native 侧就退不出去，
+     *  release 后 threadLoop 继续访问已销毁对象 → 8.1 CFI invalid vtable SIGABRT */
     private void dispatchFft(byte[] fft) {
-        FrameSink s;
-        synchronized (this) { s = sink; }
+        FrameSink s = sink;
         if (s == null) return;
         int count = s.getBarCount();
         if (count <= 0) return;
@@ -585,20 +581,27 @@ public final class SpectrumEngine {
             final Visualizer v = visualizer;
             visualizer = null;
             visualizerEnabledSessionId = 0;
-            retryInProgress = false;
             lastTeardownAt = SystemClock.elapsedRealtime(); // startLocked 据此错峰新构造
-            try {
-                v.setEnabled(false);
-                v.setDataCaptureListener(null, 0, false, false);
-            } catch (Exception ignored) {}
-            // 延迟释放：给 native CaptureThread 退出时间
-            try {
-                mainHandler.postDelayed(() -> {
-                    try { v.release(); } catch (Exception ignored) {}
-                }, DELAYED_RELEASE_MS);
-            } catch (Exception ignored) {}
+            safeRelease(v);
         }
         retryInProgress = false;
+    }
+
+    /**
+     * 统一释放序列：禁用 + 断回调 → 延迟 native release。
+     * 任何 release 都必须走这里：8.1/13 上采集线程还在回调时直接 release，
+     * threadLoop 会访问已销毁的 Visualizer（CFI invalid vtable → SIGABRT）。
+     */
+    private void safeRelease(final Visualizer v) {
+        try {
+            v.setEnabled(false);
+            v.setDataCaptureListener(null, 0, false, false);
+        } catch (Throwable ignored) {}
+        try {
+            mainHandler.postDelayed(() -> {
+                try { v.release(); } catch (Throwable ignored) {}
+            }, DELAYED_RELEASE_MS);
+        } catch (Throwable ignored) {}
     }
 
     /** AudioRecord 线程的代际失效即自然退出；此处同步置失效并尽力 final 释放 */
