@@ -121,6 +121,10 @@ public abstract class StagePage {
     default void openLyricEffectRemembered() {}
         /** 长按页面空白区：添加到歌单（播放页公共弹窗，默认空实现） */
         default void addToPlaylist() {}
+        /** 长按上一曲：切上一个本地全库文件夹（默认空实现） */
+        default void playPreviousFolder() {}
+        /** 长按下一曲：切下一个本地全库文件夹（默认空实现） */
+        default void playNextFolder() {}
         // 进度条拖动（旧页 onSeek* 三回调：start暂停自动隐藏/to执行seek/stop恢复计时）
         void onSeekStart();
         void onSeekTo(int positionMs);

@@ -29,6 +29,10 @@ public class ControlBar extends LinearLayout {
         void onHistory();
         void onFavorite();
         void onDownload();
+        /** 长按上一曲：切上一个本地全库文件夹（默认空实现，宿主按需接入） */
+        default void onPreviousLongPress() {}
+        /** 长按下一曲：切下一个本地全库文件夹（默认空实现，宿主按需接入） */
+        default void onNextLongPress() {}
     }
 
     private android.widget.FrameLayout btnPlayPause;   // 播放键容器（玻璃子View+图标子View）
@@ -224,6 +228,9 @@ public class ControlBar extends LinearLayout {
         btnPlayPause.setOnClickListener(v -> { if (listener != null) listener.onPlayPause(); });
         btnPrevious.setOnClickListener(v -> { if (listener != null) listener.onPrevious(); });
         btnNext.setOnClickListener(v -> { if (listener != null) listener.onNext(); });
+        // 长按上一曲/下一曲：切换本地全库文件夹（返回 true 消费事件，抑制随后的单击切歌）
+        btnPrevious.setOnLongClickListener(v -> { if (listener != null) listener.onPreviousLongPress(); return true; });
+        btnNext.setOnLongClickListener(v -> { if (listener != null) listener.onNextLongPress(); return true; });
         btnPlayOrder.setOnClickListener(v -> { if (listener != null) listener.onPlayOrder(); });
         btnHistory.setOnClickListener(v -> { if (listener != null) listener.onHistory(); });
         btnFavorite.setOnClickListener(v -> { if (listener != null) listener.onFavorite(); });

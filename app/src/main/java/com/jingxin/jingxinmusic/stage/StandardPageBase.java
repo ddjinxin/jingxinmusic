@@ -320,6 +320,8 @@ public class StandardPageBase extends StagePage {
             @Override public void onPlayPause() { if (actions != null) actions.togglePlayPause(); notifyControlsActivity(); }
             @Override public void onPrevious() { if (actions != null) actions.playPrevious(); notifyControlsActivity(); }
             @Override public void onNext() { if (actions != null) actions.playNext(); notifyControlsActivity(); }
+            @Override public void onPreviousLongPress() { if (actions != null) actions.playPreviousFolder(); notifyControlsActivity(); }
+            @Override public void onNextLongPress() { if (actions != null) actions.playNextFolder(); notifyControlsActivity(); }
             @Override public void onPlayOrder() { if (actions != null) actions.togglePlayOrder(); notifyControlsActivity(); }
             @Override public void onHistory() { if (actions != null) actions.showHistoryDialog(); notifyControlsActivity(); }
             @Override public void onFavorite() {

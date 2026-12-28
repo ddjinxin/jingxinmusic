@@ -1230,6 +1230,91 @@ public class PlayerFragment extends BaseFloatFragment {
         }
     }
 
+    // ==================== 长按切文件夹（本地全库） ====================
+
+    /** 取路径的直接父目录（顶层文件返回 "/"） */
+    private static String parentDirOf(String path) {
+        int i = path.lastIndexOf('/');
+        return i > 0 ? path.substring(0, i) : "/";
+    }
+
+    /** 取路径末段名称（Toast 显示用） */
+    private static String lastSegment(String path) {
+        int i = path.lastIndexOf('/');
+        return (i >= 0 && i < path.length() - 1) ? path.substring(i + 1) : path;
+    }
+
+    /**
+     * 长按上一首/下一首：本地全库文件夹间切换。
+     * 以当前歌的直接父目录在「全库所有含歌目录（按完整路径排序）」中的位置为基准，
+     * 跳到相邻文件夹（首尾循环）并播其第一首（失效文件顺延，最多试 3 首）。
+     * 播放队列同步切为该文件夹（folder 模式，上下文同步服务端与本页 args，防重启恢复错位）。
+     * 非本地歌 / 只有一个文件夹 / 定位失败时降级为普通上一首/下一首。
+     */
+    private void switchFolder(int direction) {
+        if (!bound || playerBinder == null) return;
+        Song cur = playerBinder.getCurrentSong();
+        if (cur == null || cur.filePath == null || !cur.filePath.startsWith("/")
+                || allSongs == null || allSongs.isEmpty()) {
+            if (direction > 0) playNext(); else playPrevious();
+            return;
+        }
+        // 全库按直接父目录分组（TreeMap 完整路径排序：跨歌手/层级循环，顺序稳定）
+        java.util.TreeMap<String, List<Song>> dirs = new java.util.TreeMap<>();
+        for (Song s : allSongs) {
+            if (s.filePath == null || !s.filePath.startsWith("/")) continue;
+            String d = parentDirOf(s.filePath);
+            List<Song> l = dirs.get(d);
+            if (l == null) { l = new ArrayList<>(); dirs.put(d, l); }
+            l.add(s);
+        }
+        if (dirs.size() <= 1) {
+            if (direction > 0) playNext(); else playPrevious();
+            return;
+        }
+        List<String> dirList = new ArrayList<>(dirs.keySet());
+        int curIdx = dirList.indexOf(parentDirOf(cur.filePath));
+        if (curIdx < 0) { // 当前歌目录不在库中（缓存陈旧）：降级普通切歌
+            if (direction > 0) playNext(); else playPrevious();
+            return;
+        }
+        int size = dirList.size();
+        int targetIdx = ((curIdx + direction) % size + size) % size;
+        String targetDir = dirList.get(targetIdx);
+        List<Song> folderSongs = dirs.get(targetDir);
+        // 第一首失效顺延，最多试 3 首（只 stat 3 次，不批量校验全库）
+        Song pick = null;
+        int pickIdx = -1;
+        for (int i = 0; i < folderSongs.size() && i < 3; i++) {
+            Song s = folderSongs.get(i);
+            if (new java.io.File(s.filePath).exists()) { pick = s; pickIdx = i; break; }
+        }
+        if (pick == null) {
+            android.widget.Toast.makeText(requireContext(), "目标文件夹没有可播放的歌曲", android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
+        // 队列与上下文同步切为该文件夹（folder 模式）
+        ArrayList<String> paths = new ArrayList<>();
+        for (Song s : folderSongs) paths.add(s.filePath);
+        playerBinder.setPlaylistContext("folder", paths);
+        playerBinder.setPlaylist(folderSongs);
+        if (getArguments() != null) {
+            getArguments().putStringArrayList("folder_song_paths", paths);
+        }
+        playlistMode = "folder";
+        song = pick;
+        position = pickIdx;
+        playerBinder.playSongAtPosition(pickIdx);
+        startSpectrumWithPermission();
+        loadCover();
+        fetchLyrics();
+        checkFavoriteStatus();
+        updateDownloadButtonVisibility();
+        saveLastPlayed();
+        updateControlsAutoHideState(true);
+        android.widget.Toast.makeText(requireContext(), "已切换到 " + lastSegment(targetDir), android.widget.Toast.LENGTH_SHORT).show();
+    }
+
     /**
      * 切换播放顺序：顺序 → 随机 → 单曲循环
      */
@@ -1917,6 +2002,8 @@ public class PlayerFragment extends BaseFloatFragment {
             @Override public void togglePlayPause() { base.togglePlayPause(); }
             @Override public void playPrevious() { base.playPrevious(); }
             @Override public void playNext() { base.playNext(); }
+            @Override public void playPreviousFolder() { base.playPreviousFolder(); }
+            @Override public void playNextFolder() { base.playNextFolder(); }
             @Override public void togglePlayOrder() { base.togglePlayOrder(); }
             @Override public void showHistoryDialog() { base.showHistoryDialog(); }
             @Override public void toggleFavorite() { base.toggleFavorite(); }
@@ -1955,6 +2042,8 @@ public class PlayerFragment extends BaseFloatFragment {
             @Override public void togglePlayPause() { base.togglePlayPause(); }
             @Override public void playPrevious() { base.playPrevious(); }
             @Override public void playNext() { base.playNext(); }
+            @Override public void playPreviousFolder() { base.playPreviousFolder(); }
+            @Override public void playNextFolder() { base.playNextFolder(); }
             @Override public void togglePlayOrder() { base.togglePlayOrder(); }
             @Override public void showHistoryDialog() { base.showHistoryDialog(); }
             @Override public void toggleFavorite() { base.toggleFavorite(); }
@@ -1992,6 +2081,8 @@ public class PlayerFragment extends BaseFloatFragment {
             @Override public void togglePlayPause() { PlayerFragment.this.togglePlayPause(); }
             @Override public void playPrevious() { PlayerFragment.this.playPrevious(); }
             @Override public void playNext() { PlayerFragment.this.playNext(); }
+            @Override public void playPreviousFolder() { PlayerFragment.this.switchFolder(-1); }
+            @Override public void playNextFolder() { PlayerFragment.this.switchFolder(1); }
             @Override public void togglePlayOrder() { PlayerFragment.this.togglePlayOrder(); }
             @Override public void showHistoryDialog() { PlayerFragment.this.togglePlaybackPanel(); }
             @Override public void toggleFavorite() { PlayerFragment.this.toggleFavorite(); }
