@@ -6,13 +6,24 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
+import android.util.Log;
 import android.view.View;
 
 import com.jingxin.jingxinmusic.util.PerfProfile;
 
 /**
  * 动态背景基类：帧链、漂移缓入缓停、低音包络、切色淡出、宿主闸门与日夜状态。
+ *
+ * 线程模型：主线程只做时序推进（drift/bass 包络）与成品位图上屏；每像素的
+ * render()+setPixels 在共享渲染线程上完成（乒乓双缓冲：渲染线程写后缓冲、
+ * 主线程画前缓冲，帧完成经 Handler 回主线程交换引用）。渲染慢于帧率时跳帧
+ * 而非排队，主线程不再为背景花一毫秒——频谱/歌词的 UI 帧不被背景挤掉。
+ *
+ * 可见性保障：drift/bass 按值随任务快照传递，颜色/派生色在主线程写入后经
+ * Handler 投递建立 happens-before，渲染线程读到的必是发布后的值；叠层
+ * onOverlay 只读不变的 hash 表与 drift/bass，两线程无共享可变缓存。
  *
  * 烟雾（FogBackdropView）与极光（PolarBackdropView）只实现各自的渲染核：
  * - div()：小画布分频（原版 CPU 路径 div=8，GPU 路径 div=2）
@@ -26,6 +37,7 @@ import com.jingxin.jingxinmusic.util.PerfProfile;
  */
 public abstract class BackdropViewBase extends View {
 
+    private static final String TAG = "Backdrop";
     private static final long FADE_MS = 700;
 
     /** 0~255 分量换算（乘法代替逐像素除法） */
@@ -35,9 +47,31 @@ public abstract class BackdropViewBase extends View {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable frame = this::onFrame;
 
+    /** 共享渲染线程：全部背景实例合用（同一时刻最多一个皮肤真正上屏，单线程足够）。
+     *  惰性启动的守护线程，进程存活期内复用，不随视图释放销毁 */
+    private static volatile Handler sRenderHandler;
+
+    private static Handler renderHandler() {
+        Handler h = sRenderHandler;
+        if (h == null) {
+            synchronized (BackdropViewBase.class) {
+                if (sRenderHandler == null) {
+                    HandlerThread t = new HandlerThread("BackdropRender");
+                    t.start();
+                    sRenderHandler = new Handler(t.getLooper());
+                }
+                h = sRenderHandler;
+            }
+        }
+        return h;
+    }
+
     /** 低音源（播放页喂 SpectrumView；效果页无频谱时为包装包络的适配器，可为 null） */
     protected final BassSource spectrum;
+    /** 前缓冲（仅主线程绘制） */
     protected Bitmap canvas, before;
+    /** 后缓冲（仅渲染线程写入；px/cw/ch 同为渲染任务私有，主线程只在无在途任务时重建） */
+    protected Bitmap backCanvas;
     protected int[] px;
     protected int cw, ch;
 
@@ -184,8 +218,7 @@ public abstract class BackdropViewBase extends View {
         float raw = playing && spectrum != null ? spectrum.getBassLevel() : 0f;
         float tau = raw > bass ? 0.45f : 1.4f;
         bass += (raw - bass) * (1f - (float) Math.exp(-dt / tau));
-        drawFrame();
-        invalidate();
+        drawFrame();  // 像素渲染在渲染线程，帧完成回调里 invalidate
         if (speed > 0f || bass > 0.002f) {
             // 固定时基排帧：渲染耗时不再累加到间隔上（旧写法实际是 33ms + 渲染耗时，越慢越掉）
             nextNs += frameNs;
@@ -202,24 +235,85 @@ public abstract class BackdropViewBase extends View {
         }
     }
 
+    // ==================== 渲染线程（乒乓双缓冲）====================
+
+    /** 一帧渲染在途（仅主线程读写）；在途时新请求只记 pendingRedraw，不排队（跳帧防积压） */
+    private boolean renderInFlight;
+    /** 在途期间被跳过的重绘请求（换色/暂停态补帧），完成后自动补渲一帧 */
+    private boolean pendingRedraw;
+
     private void drawFrame() {
         int w = getWidth(), h = getHeight();
         if (w <= 0 || h <= 0) return;
         // 小画布宽按视口真实宽高比反推：避免取整后长宽缩放比不一致（竖屏/悬浮小窗被拉宽）
         int nh = Math.max(16, h / div());
         int nw = Math.max(16, Math.round(nh * (float) w / h));
-        if (canvas == null || cw != nw || ch != nh) {
-            if (canvas != null) canvas.recycle();
-            if (before != null) before.recycle();
-            before = null;
-            fadeStart = -1;
-            canvas = Bitmap.createBitmap(nw, nh, Bitmap.Config.ARGB_8888);
-            px = new int[nw * nh];
+        if (backCanvas == null || cw != nw || ch != nh) {
             cw = nw;
             ch = nh;
+            px = new int[nw * nh];
+            backCanvas = Bitmap.createBitmap(nw, nh, Bitmap.Config.ARGB_8888);
+            // 旧的 canvas/backCanvas 不在这里 recycle：可能仍被在途渲染任务持有
+            // （8.1 上 recycle 后 setPixels/drawBitmap 直接崩）；小画布仅 ~40KB，交给 GC
+            if (canvas == null) {
+                renderSync();   // 无成品帧可垫底：同步渲染一帧防止切皮肤瞬间闪空
+                return;
+            }
+            // 尺寸变化但在途渲染持有旧目标：completion 时 target!=backCanvas 自动丢弃，
+            // 下一帧请求会以新缓冲重渲；onDraw 期间旧 canvas 拉伸垫底
         }
-        render(px, cw, ch, drift, Math.min(bass, 1f));
-        canvas.setPixels(px, 0, cw, 0, 0, cw, ch);
+        if (renderInFlight) {
+            pendingRedraw = true;
+            return;
+        }
+        dispatchRender();
+    }
+
+    /** 后台渲一帧：渲染线程 render+setPixels → 帧完成回主线程换前缓冲并 invalidate */
+    private void dispatchRender() {
+        renderInFlight = true;
+        final Bitmap target = backCanvas;
+        final int[] buf = px;
+        final int rw = cw, rh = ch;
+        final float t = drift, b = Math.min(bass, 1f);
+        renderHandler().post(() -> {
+            try {
+                render(buf, rw, rh, t, b);
+                target.setPixels(buf, 0, rw, 0, 0, rw, rh);
+            } catch (Throwable e) {
+                // 渲染异常兜底：保留上一帧继续显示（旧实现此处是主线程未捕获异常=整进程崩溃）
+                Log.e(TAG, "render failed: " + getClass().getSimpleName(), e);
+            }
+            handler.post(() -> onRenderDone(target));
+        });
+    }
+
+    /** 帧完成（主线程）：交换前后缓冲；尺寸已被重建/顶替的目标直接丢弃，不误挂前缓冲 */
+    private void onRenderDone(Bitmap target) {
+        renderInFlight = false;
+        if (target == backCanvas && !target.isRecycled()) {
+            final Bitmap old = canvas;
+            canvas = target;
+            backCanvas = old;
+            invalidate();
+        }
+        if (pendingRedraw) {
+            pendingRedraw = false;
+            drawFrame();
+        }
+    }
+
+    /** 同步渲染一帧（仅首帧无成品可垫时用，成本与旧实现首帧一致） */
+    private void renderSync() {
+        try {
+            render(px, cw, ch, drift, Math.min(bass, 1f));
+            backCanvas.setPixels(px, 0, cw, 0, 0, cw, ch);
+            canvas = backCanvas;
+            backCanvas = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888);
+            invalidate();
+        } catch (Throwable e) {
+            Log.e(TAG, "first render failed: " + getClass().getSimpleName(), e);
+        }
     }
 
     /** 换色：旧画布留一份，700ms 期间垫底，新画布淡入盖过 */

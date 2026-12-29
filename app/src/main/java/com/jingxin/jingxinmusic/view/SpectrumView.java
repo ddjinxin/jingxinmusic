@@ -66,6 +66,8 @@ public class SpectrumView extends View implements BassSource {
     private int columnarCount = COLUMNAR_COUNT_PORTRAIT;
     // 渐变柱状：柱数随宽度（左右各留5px，柱宽15px+柱距10px=预算25px，镜像 2×bin）
     private int gradCount = 22;
+    /** 渐变柱状当前柱宽：由屏宽派生（窄屏收细），替代原先写死的 15px */
+    private float gradBarW = 15f;
     private final GradientSpectrumPipeline gradPipe = new GradientSpectrumPipeline(); // 渐变柱状数据管线
     private final Paint gradPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     
@@ -799,8 +801,11 @@ public class SpectrumView extends View implements BassSource {
                     rebuildArrays();
                 }
             }
-            // 渐变柱状模式：随宽度重算（左右各留5px，柱宽15px+柱距10px=预算25px，镜像 2×bin）
-            int newGradCount = Math.max(1, Math.min((w - 10) / 25, 1023) / 2);
+            // 渐变柱状模式：柱距随宽度缩放（宽/46，夹 13~26px），窄屏自动加密变细；
+            // 柱宽 = 柱距×0.6（夹 8~16px），不再写死 15px（720 宽原本只剩 28 根、柱粗）
+            float newPitch = Math.max(13f, Math.min(26f, w / 46f));
+            int newGradCount = Math.max(1, Math.min((int) ((w - 10f) / (2f * newPitch)), 511));
+            gradBarW = Math.max(8f, Math.min(16f, newPitch * 0.6f));
             if (newGradCount != gradCount) {
                 gradCount = newGradCount;
                 if (currentStyle == STYLE_GRADIENT) {
@@ -895,19 +900,20 @@ public class SpectrumView extends View implements BassSource {
                 // 渐变柱状静态：任意数据下柱高均有 10px 保底，空闲画满排底柱（渐变同款，取色链同 drawGradientBars）
                 int h = getHeight();
                 int w = getWidth();
-// 左右各 5px：可用宽 w-10，柱宽15px、柱距约10px（预算25px，剩余均到间隙）——静态底柱
-                float gap = currentCount > 1 ? (w - 10 - currentCount * 15f) / (currentCount - 1) : 0f;
+                // 左右各 5px，柱宽取 gradBarW（随屏宽派生），剩余均到间隙
+                float barW = gradBarW;
+                float gap = currentCount > 1 ? (w - 10 - currentCount * barW) / (currentCount - 1) : 0f;
                 if (gap < 0f) gap = 0f;
                 int[] gradColors = customBarColors != null ? customBarColors :
                         (tintColors != null ? tintColors :
                         (isNightMode ? nightGradientColors : gradientColors));
                 for (int i = 0; i < currentCount; i++) {
-                    float x = 5f + i * (15f + gap);
+                    float x = 5f + i * (barW + gap);
                     float top = h - 10f;
-                    gradPaint.setShader(new LinearGradient(x + 7.5f, h, x + 7.5f, top,
+                    gradPaint.setShader(new LinearGradient(x + barW / 2, h, x + barW / 2, top,
                             new int[]{gradColors[0], gradColors[1], 0x00000000},
                             null, Shader.TileMode.MIRROR));
-                    canvas.drawRoundRect(x, top, x + 15f, h, 7.5f, 7.5f, gradPaint);
+                    canvas.drawRoundRect(x, top, x + barW, h, barW / 2, barW / 2, gradPaint);
                 }
                 gradPaint.setShader(null);
                 break;
@@ -1086,8 +1092,9 @@ public class SpectrumView extends View implements BassSource {
         // 防越界：视图变宽（旋转/页切换/悬浮窗调整）后 currentCount 立即更新，显示数组
         // 待下一帧数据到达才重建（数据分支检测长度不足时重新 clone），窗口期按实长绘制
         int count = Math.min(currentCount, d.length);
-        // 左右各 5px：可用宽 w-10，柱宽15px，柱距自适应微调（居中对称）
-        float gap = count > 1 ? (w - 10 - count * 15f) / (count - 1) : 0f;
+        // 左右各 5px：可用宽 w-10，柱宽取 gradBarW（随屏宽派生），剩余均到柱距（居中对称）
+        float barW = gradBarW;
+        float gap = count > 1 ? (w - 10 - count * barW) / (count - 1) : 0f;
         if (gap < 0f) gap = 0f;
         int[] colors = customBarColors != null ? customBarColors :
                 (tintColors != null ? tintColors :
@@ -1109,12 +1116,12 @@ public class SpectrumView extends View implements BassSource {
         for (int i = 0; i < count; i++) {
             float f3 = d[i];                         // 柱高 = 显示值直译像素（静心满幅，cap=条带高）
             float top = f3 <= 10f ? h - 10f : h - f3;    // 10px 保底
-            float x = 5f + i * (15f + gap);                 // 左右各 5px，柱宽 15px
+            float x = 5f + i * (barW + gap);                 // 左右各 5px
             // 柱高→渐变段：scale/translate 后 v=0 在柱底(=colors[0])、v=1 在柱顶(=透明)
             gradBarMatrix.setScale(1f, top - h);
-            gradBarMatrix.postTranslate(x + 7.5f, h);
+            gradBarMatrix.postTranslate(x + barW / 2, h);
             gradBarShader.setLocalMatrix(gradBarMatrix);
-            canvas.drawRoundRect(x, top, x + 15f, h, 7.5f, 7.5f, gradPaint);
+            canvas.drawRoundRect(x, top, x + barW, h, barW / 2, barW / 2, gradPaint);
         }
         gradBarShader.setLocalMatrix(null);
         gradPaint.setShader(null);
