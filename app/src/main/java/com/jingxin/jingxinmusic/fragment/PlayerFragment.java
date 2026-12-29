@@ -2101,7 +2101,15 @@ public class PlayerFragment extends BaseFloatFragment {
             @Override public boolean isBiliDownloadEnabled() { return biliDownloadEnabled; }
             @Override public void exitPlayerPage() {
                 stopSpectrum();
-                requireActivity().onBackPressed();
+                // 正常态直接出栈：不绕 Activity.onBackPressed，避免悬浮判断把“出栈”
+                // 变成“replace 首页 + 栈里留着播放页记录”（回全屏再按返回会翻回播放页）
+                androidx.fragment.app.FragmentManager fm = getParentFragmentManager();
+                if (!com.jingxin.jingxinmusic.floatwindow.LecoFloatManager.getInstance().isFloating()
+                        && fm.getBackStackEntryCount() > 0) {
+                    fm.popBackStack();
+                } else {
+                    requireActivity().onBackPressed();
+                }
             }
             @Override public void switchOutfitStyle() { PlayerFragment.this.showStylePicker(); }
             @Override public void playSongAtPosition(int queueIndex) {

@@ -202,6 +202,9 @@ public class MainFragment extends BaseFloatFragment {
     private File favDir;
 
     private boolean hasAutoResumed = false;
+    private static final String STATE_AUTO_RESUMED = "has_auto_resumed";
+    /** 进程内是否已消费过启动直达：Activity/Fragment 被重建也不复位（直达语义=本次启动一次） */
+    private static boolean sAutoResumeConsumed = false;
 
     /** 标记已自动恢复过，防止悬浮返回时 new MainFragment 又自动跳到播放页 */
     public void setAutoResumed(boolean value) {
@@ -356,6 +359,12 @@ public class MainFragment extends BaseFloatFragment {
     public void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        // Activity 被系统回收重建（车机低内存/悬浮久留）时 Fragment 状态会一并恢复：
+        // 直达守卫必须跟着回来，否则首页刚恢复就被 autoResumeLastPlayed 又送进播放页
+        if (savedInstanceState != null) {
+            hasAutoResumed = savedInstanceState.getBoolean(STATE_AUTO_RESUMED, false);
+        }
+
         permissionLauncher = registerForActivityResult(
                 new ActivityResultContracts.RequestPermission(),
                 isGranted -> {
@@ -407,6 +416,12 @@ public class MainFragment extends BaseFloatFragment {
                         if (tvSongCount != null) tvSongCount.setText("需要存储权限才能扫描音乐");
                     }
                 });
+    }
+
+    @Override
+    public void onSaveInstanceState(@NonNull Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean(STATE_AUTO_RESUMED, hasAutoResumed);
     }
 
     @Override
@@ -993,6 +1008,7 @@ public class MainFragment extends BaseFloatFragment {
         if (getActivity() == null || !isAdded() || mRootView == null) return;
         // 任何主动进入播放页（点歌/mini条/浏览/自动恢复）后，返回列表页时都不应再自动跳回播放页
         hasAutoResumed = true;
+        sAutoResumeConsumed = true;
         mRootView.post(() -> {
             // post 执行时 Fragment/Activity 可能已被销毁（乐酷分屏切换、崩溃重启竞态）
             if (getActivity() == null || !isAdded() || isActivityGone()) return;
@@ -4174,7 +4190,7 @@ public class MainFragment extends BaseFloatFragment {
     // ==================== 自动恢复上次播放 ====================
 
     private boolean autoResumeLastPlayed(List<Song> songs) {
-        if (hasAutoResumed) {
+        if (hasAutoResumed || sAutoResumeConsumed) {
             return false;
         }
 
@@ -4227,6 +4243,7 @@ public class MainFragment extends BaseFloatFragment {
         }
 
         hasAutoResumed = true;
+        sAutoResumeConsumed = true;
         navigateToPlayer(args);
         return true;
     }

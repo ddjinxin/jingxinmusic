@@ -4,6 +4,7 @@ import android.content.Intent;
 import android.os.Bundle;
 
 import androidx.fragment.app.Fragment;
+import androidx.fragment.app.FragmentManager;
 import androidx.fragment.app.FragmentTransaction;
 
 import com.jingxin.jingxinmusic.floatwindow.BaseFloatActivity;
@@ -29,6 +30,9 @@ public class HostActivity extends BaseFloatActivity {
 
     /** 置 true 后 MainFragment.onResume 强制切到云盘 tab 并落在洛雪源目录根（导入/切换脚本后回目录） */
     public boolean pendingLxRoot = false;
+
+    /** 悬浮态点过返回：此时不能 pop，等回前台再清空返回栈（否则栈里一直压着播放页） */
+    private boolean pendingClearBackStack = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -107,6 +111,13 @@ public class HostActivity extends BaseFloatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        // 悬浮态按过返回：此时 FragmentManager 已 RESUMED，补上清栈
+        // （popBackStack 会把栈里记录的旧首页放回来，也是首页，视觉无跳变）
+        if (pendingClearBackStack && !LecoFloatManager.getInstance().isFloating()
+                && getSupportFragmentManager().getBackStackEntryCount() > 0) {
+            pendingClearBackStack = false;
+            getSupportFragmentManager().popBackStack(null, FragmentManager.POP_BACK_STACK_INCLUSIVE);
+        }
     }
 
     /**
@@ -148,19 +159,24 @@ public class HostActivity extends BaseFloatActivity {
 
     @Override
     public void onBackPressed() {
+        FragmentManager fm = getSupportFragmentManager();
         if (LecoFloatManager.getInstance().isFloating()) {
             // 悬浮态：Activity 已被 onStop，FragmentManager 处于 stopped 状态
             // popBackStack / popBackStackImmediate 都会抛 IllegalStateException
-            // 直接 replace 回 MainFragment，不用 back stack
-            // 但要先把 MainFragment 的 hasAutoResumed 设为 true 防止自动跳回播放页
+            // 只能 replace 回 MainFragment；但栈里那条播放页记录必须随后清掉，
+            // 否则回到全屏再按返回会把它翻回来（表现为“退回首页又进播放页”）
+            if (fm.findFragmentById(R.id.fragment_container) instanceof MainFragment) {
+                return; // 已经是首页，别每按一次都叠一个新实例（白跑扫描/绑服务）
+            }
             MainFragment mainFragment = new MainFragment();
             mainFragment.setAutoResumed(true);
-            FragmentTransaction ft = getSupportFragmentManager().beginTransaction()
-                    .replace(R.id.fragment_container, mainFragment);
-            ft.commitAllowingStateLoss();
+            fm.beginTransaction()
+                    .replace(R.id.fragment_container, mainFragment)
+                    .commitAllowingStateLoss();
+            pendingClearBackStack = fm.getBackStackEntryCount() > 0;
         } else {
-            if (getSupportFragmentManager().getBackStackEntryCount() > 0) {
-                getSupportFragmentManager().popBackStack();
+            if (fm.getBackStackEntryCount() > 0) {
+                fm.popBackStack();
             } else {
                 super.onBackPressed();
             }
