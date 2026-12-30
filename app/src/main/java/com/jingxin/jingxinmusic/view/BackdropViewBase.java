@@ -248,7 +248,13 @@ public abstract class BackdropViewBase extends View {
         // 小画布宽按视口真实宽高比反推：避免取整后长宽缩放比不一致（竖屏/悬浮小窗被拉宽）
         int nh = Math.max(16, h / div());
         int nw = Math.max(16, Math.round(nh * (float) w / h));
-        if (backCanvas == null || cw != nw || ch != nh) {
+        // 按位图真实尺寸判断，而不是 cw/ch 这对「上次申请的尺寸」：
+        // 交换后 backCanvas 可能是上一尺寸的前缓冲（分屏拖宽时必然如此），
+        // 只看 cw/ch 会判定「尺寸没变」，把新尺寸的像素往旧尺寸位图里 setPixels
+        // （越界被吞），随后又把这张旧尺寸帧换上前台 —— 表现为调整宽度时背景
+        // 在「正确帧 / 拉伸旧帧」之间逐帧交替，一直闪
+        if (backCanvas == null || backCanvas.isRecycled()
+                || backCanvas.getWidth() != nw || backCanvas.getHeight() != nh) {
             cw = nw;
             ch = nh;
             px = new int[nw * nh];
@@ -291,13 +297,20 @@ public abstract class BackdropViewBase extends View {
     /** 帧完成（主线程）：交换前后缓冲；尺寸已被重建/顶替的目标直接丢弃，不误挂前缓冲 */
     private void onRenderDone(Bitmap target) {
         renderInFlight = false;
-        if (target == backCanvas && !target.isRecycled()) {
+        // 目标尺寸必须仍是当前小画布尺寸才交换：拖宽过程中旧目标作废，
+        // 换成旧尺寸帧会被拉伸显示，与新帧交替即成闪动
+        boolean needRedraw = pendingRedraw;
+        if (target == backCanvas && !target.isRecycled()
+                && target.getWidth() == cw && target.getHeight() == ch) {
             final Bitmap old = canvas;
             canvas = target;
             backCanvas = old;
             invalidate();
+        } else {
+            // 旧尺寸帧被丢弃：按当前尺寸补渲一帧，暂停态也不会停在拉伸帧上
+            needRedraw = true;
         }
-        if (pendingRedraw) {
+        if (needRedraw) {
             pendingRedraw = false;
             drawFrame();
         }
