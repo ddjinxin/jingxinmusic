@@ -56,7 +56,18 @@ deepSource 场景）借鉴自 Cloudy（作者 nya-owo），特此注明出处并
 
 ---
 
-## 📢 最新版本 (v1.1.0.0)
+## 📢 最新版本 (v1.1.0.1)
+
+### v1.1.0.1 (2026-12)
+#### 新功能
+
+- 播放风格、皮肤背景、歌词动效新增「随机」模式
+- 新增洛雪插件音源播放
+
+#### 修复
+
+- 修复 BUG 和稳定性
+
 
 ### v1.1.0.0 (2026-12)
 #### 新功能
@@ -408,7 +419,18 @@ deepSource 场景）借鉴自 Cloudy（作者 nya-owo），特此注明出处并
 
 <!--EN-->
 
-## 📢 Latest Version (v1.1.0.0)
+## 📢 Latest Version (v1.1.0.1)
+
+### v1.1.0.1 (2026-12)
+#### New Features
+
+- Random mode for playback styles, background skins and lyric effects
+- LX plugin music source playback
+
+#### Fixes
+
+- Bug and stability fixes
+
 
 ### v1.1.0.0 (2026-12)
 #### New Features
