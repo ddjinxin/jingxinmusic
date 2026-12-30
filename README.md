@@ -45,6 +45,9 @@ folia 的 classic/pendolo/cadenza/tilt/partita/fume/diorama）为
 michael007js，无明确许可声明，特此注明出处并致谢）。五种动态背景皮肤
 （烟雾/极光/星空/月夜/深海，源自 Cloudy 的 fog / aurora / stars / moon /
 deepSource 场景）借鉴自 Cloudy（作者 nya-owo），特此注明出处并致谢。
+洛雪插件音源（个人插件）为本项目的兼容实现：可运行遵循洛雪音源协议的
+第三方脚本，兼容接口参照[洛雪音乐](https://github.com/lyswhut/lx-music-mobile)（AGPL-3.0，
+作者 lyswhut）的 lx 对象约定；插件脚本由用户自行导入，内容与本项目无关。
 
 ---
 
@@ -1256,6 +1259,12 @@ Wave Ring) are ported from
 The five dynamic background skins (Fog / Aurora / Starry Sky / Moonlit Night /
 Deep Sea, from Cloudy's fog / aurora / stars / moon / deepSource scenes) are
 inspired by Cloudy (by nya-owo); attributed here with thanks.
+The LX plugin music source (personal plugins) is an independent compatible
+implementation in this project: it runs third-party scripts following the LX
+music source protocol, with compatible interfaces modelled on the lx object
+conventions of [lx-music](https://github.com/lyswhut/lx-music-mobile) (AGPL-3.0,
+by lyswhut); plugin scripts are imported by users themselves and their
+contents are unrelated to this project.
 
 ---
 
