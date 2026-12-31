@@ -27,8 +27,8 @@ android {
         applicationId "com.jingxin.jingxinmusic"
         minSdk 21
         targetSdk 36
-        versionCode 1101
-        versionName "1.1.0.1"
+        versionCode 1102
+        versionName "1.1.0.2"
         // 只保留中文资源变体：aapt2 是精确 locale 匹配，须显式列出 zh-r*（裸 "zh" 会误裁中文翻译）
         resConfigs "zh-rCN", "zh-rHK", "zh-rTW"
         ndk {
