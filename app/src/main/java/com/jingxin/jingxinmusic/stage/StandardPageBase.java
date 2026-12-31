@@ -331,7 +331,7 @@ public class StandardPageBase extends StagePage {
                     notifyControlsActivity();
                 }
             }
-            @Override public void onDownload() { if (actions != null) actions.saveBiliOffline(); notifyControlsActivity(); }
+            @Override public void onDownload() { if (actions != null) actions.saveOffline(); notifyControlsActivity(); }
         });
 
         // 侧边栏事件（PlayerSideBar 统一回调）：返回/装扮/弹窗/动效键全桥到 Fragment。
@@ -604,9 +604,9 @@ public class StandardPageBase extends StagePage {
         if (actions != null) {
             control.setFavorite(actions.isFavorite());
             controlL.setFavorite(actions.isFavorite());
-            control.setDownloadVisible(actions.isBiliSong());
-            controlL.setDownloadVisible(actions.isBiliSong());
-            boolean dlEnabled = actions.isBiliDownloadEnabled();
+            control.setDownloadVisible(actions.canDownload());
+            controlL.setDownloadVisible(actions.canDownload());
+            boolean dlEnabled = actions.isDownloadEnabled();
             control.setDownloadEnabled(dlEnabled);
             controlL.setDownloadEnabled(dlEnabled);
         }

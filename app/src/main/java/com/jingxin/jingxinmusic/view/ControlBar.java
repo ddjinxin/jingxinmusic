@@ -262,13 +262,13 @@ public class ControlBar extends LinearLayout {
         btnFavorite.setImageResource(favorite ? R.drawable.ic_favorite_filled : R.drawable.ic_favorite);
     }
 
-    /** 下载按钮可用态（B站离线检测中禁用） */
+    /** 下载按钮可用态（离线保存进行中禁用） */
     public void setDownloadEnabled(boolean enabled) {
         btnDownload.setEnabled(enabled);
         btnDownload.setAlpha(enabled ? 1f : 0.5f);
     }
 
-    /** 下载按钮显隐（非B站歌曲隐藏） */
+    /** 下载按钮显隐（不支持离线的音源隐藏） */
     public void setDownloadVisible(boolean visible) {
         btnDownload.setVisibility(visible ? View.VISIBLE : View.GONE);
     }

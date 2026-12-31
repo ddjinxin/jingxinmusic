@@ -153,7 +153,7 @@ public class PlayerFragment extends BaseFloatFragment {
         stateHub.setNightMode(visualNight());
     }
     private boolean isFavorite = false;  // 当前歌曲是否已收藏
-    private boolean biliDownloadEnabled = true; // B站离线保存进行中置 false（下载键禁用）
+    private boolean downloadEnabled = true; // 离线保存进行中置 false（下载键禁用）
 
     // 封面风格：0=经典, 1=沉浸, 2=唱片机
     private static final int COVER_STYLE_CLASSIC = 0;
@@ -1388,40 +1388,32 @@ public class PlayerFragment extends BaseFloatFragment {
     }
 
     /**
-     * 保存B站歌曲到本地（离线保存）
+     * 离线保存当前歌曲：B站与插件（洛雪）走同一条统一下载流程，
+     * 产物一律内嵌封面/歌词/标题/歌手，落到 Download/music/
      */
-    private void saveBiliOffline() {
+    private void saveOffline() {
         if (song == null) return;
 
-        // 只对B站音源显示下载按钮，点击时校验
-        if (song.sourceType != Song.SOURCE_BILI &&
-                !(song.filePath != null && song.filePath.startsWith("bili://"))) {
-            android.widget.Toast.makeText(requireContext(), "仅支持B站音源离线保存",
-                    android.widget.Toast.LENGTH_SHORT).show();
-            return;
-        }
-
-        // 检查是否已保存
-        if (com.jingxin.jingxinmusic.util.BiliOfflineSaver.isSaved(requireContext(), song)) {
-            android.widget.Toast.makeText(requireContext(), "已保存过，无需重复保存",
+        if (!com.jingxin.jingxinmusic.util.OfflineSaver.canSave(song)) {
+            android.widget.Toast.makeText(requireContext(), "该音源暂不支持离线保存",
                     android.widget.Toast.LENGTH_SHORT).show();
             return;
         }
 
         // 禁用按钮防止重复点击
-        biliDownloadEnabled = false;
+        downloadEnabled = false;
         notifyActivePageControlExtras();
         android.widget.Toast.makeText(requireContext(), "开始离线保存...",
                 android.widget.Toast.LENGTH_SHORT).show();
 
-        com.jingxin.jingxinmusic.util.BiliOfflineSaver.saveAsync(requireContext(), song,
-                new com.jingxin.jingxinmusic.util.BiliOfflineSaver.SaveCallback() {
+        com.jingxin.jingxinmusic.util.OfflineSaver.saveAsync(requireContext(), song,
+                new com.jingxin.jingxinmusic.util.OfflineSaver.SaveCallback() {
                     @Override
-                    public void onSuccess(java.io.File m4aFile) {
+                    public void onSuccess(String path) {
                         runOnUi(() -> {
-                            biliDownloadEnabled = true; notifyActivePageControlExtras();
+                            downloadEnabled = true; notifyActivePageControlExtras();
                             android.widget.Toast.makeText(requireContext(),
-                                    "已保存到 Download/music/",
+                                    path,
                                     android.widget.Toast.LENGTH_SHORT).show();
                         });
                     }
@@ -1429,7 +1421,7 @@ public class PlayerFragment extends BaseFloatFragment {
                     @Override
                     public void onSkipped(String reason) {
                         runOnUi(() -> {
-                            biliDownloadEnabled = true; notifyActivePageControlExtras();
+                            downloadEnabled = true; notifyActivePageControlExtras();
                             android.widget.Toast.makeText(requireContext(),
                                     reason, android.widget.Toast.LENGTH_SHORT).show();
                         });
@@ -1438,7 +1430,7 @@ public class PlayerFragment extends BaseFloatFragment {
                     @Override
                     public void onFailed(String error) {
                         runOnUi(() -> {
-                            biliDownloadEnabled = true; notifyActivePageControlExtras();
+                            downloadEnabled = true; notifyActivePageControlExtras();
                             android.widget.Toast.makeText(requireContext(),
                                     "保存失败: " + error,
                                     android.widget.Toast.LENGTH_SHORT).show();
@@ -1453,10 +1445,10 @@ public class PlayerFragment extends BaseFloatFragment {
     }
 
     /**
-     * 更新下载按钮可见性：仅B站音源显示
+     * 更新下载按钮可见性：B站 / 插件音源显示
      */
     private void updateDownloadButtonVisibility() {
-        notifyActivePageControlExtras(); // V2 页经 actions.isBiliSong() 自行判显隐
+        notifyActivePageControlExtras(); // V2 页经 actions.canDownload() 自行判显隐
     }
 
     /**
@@ -2007,14 +1999,14 @@ public class PlayerFragment extends BaseFloatFragment {
             @Override public void togglePlayOrder() { base.togglePlayOrder(); }
             @Override public void showHistoryDialog() { base.showHistoryDialog(); }
             @Override public void toggleFavorite() { base.toggleFavorite(); }
-            @Override public void saveBiliOffline() { base.saveBiliOffline(); }
+            @Override public void saveOffline() { base.saveOffline(); }
             @Override public void showSpectrumPicker(View anchor) { base.showSpectrumPicker(anchor); }
             @Override public void showEffectPickerPopup(View anchor) { base.showEffectPickerPopup(anchor); }
             @Override public void showLyricSearchPopup(View anchor) { base.showLyricSearchPopup(anchor); }
             @Override public void openLyricEffect() { base.openLyricEffect(); }
             @Override public boolean isFavorite() { return base.isFavorite(); }
-            @Override public boolean isBiliSong() { return base.isBiliSong(); }
-            @Override public boolean isBiliDownloadEnabled() { return base.isBiliDownloadEnabled(); }
+            @Override public boolean canDownload() { return base.canDownload(); }
+            @Override public boolean isDownloadEnabled() { return base.isDownloadEnabled(); }
             @Override public void exitPlayerPage() { base.exitPlayerPage(); }
             @Override public void switchOutfitStyle() { base.switchOutfitStyle(); }
             @Override public void onSeekStart() { base.onSeekStart(); }
@@ -2047,14 +2039,14 @@ public class PlayerFragment extends BaseFloatFragment {
             @Override public void togglePlayOrder() { base.togglePlayOrder(); }
             @Override public void showHistoryDialog() { base.showHistoryDialog(); }
             @Override public void toggleFavorite() { base.toggleFavorite(); }
-            @Override public void saveBiliOffline() { base.saveBiliOffline(); }
+            @Override public void saveOffline() { base.saveOffline(); }
             @Override public void showSpectrumPicker(View anchor) { base.showSpectrumPicker(anchor); }
             @Override public void showEffectPickerPopup(View anchor) { base.showEffectPickerPopup(anchor); }
             @Override public void showLyricSearchPopup(View anchor) { base.showLyricSearchPopup(anchor); }
             @Override public void openLyricEffect() { base.openLyricEffect(); }
             @Override public boolean isFavorite() { return base.isFavorite(); }
-            @Override public boolean isBiliSong() { return base.isBiliSong(); }
-            @Override public boolean isBiliDownloadEnabled() { return base.isBiliDownloadEnabled(); }
+            @Override public boolean canDownload() { return base.canDownload(); }
+            @Override public boolean isDownloadEnabled() { return base.isDownloadEnabled(); }
             @Override public void exitPlayerPage() { base.exitPlayerPage(); }
             @Override public void switchOutfitStyle() { base.switchOutfitStyle(); }
             @Override public void onSeekStart() { base.onSeekStart(); }
@@ -2086,7 +2078,7 @@ public class PlayerFragment extends BaseFloatFragment {
             @Override public void togglePlayOrder() { PlayerFragment.this.togglePlayOrder(); }
             @Override public void showHistoryDialog() { PlayerFragment.this.togglePlaybackPanel(); }
             @Override public void toggleFavorite() { PlayerFragment.this.toggleFavorite(); }
-            @Override public void saveBiliOffline() { PlayerFragment.this.saveBiliOffline(); }
+            @Override public void saveOffline() { PlayerFragment.this.saveOffline(); }
             @Override public void showSpectrumPicker(View anchor) { PlayerFragment.this.showSpectrumPicker(); }
             @Override public void showEffectPickerPopup(View anchor) { PlayerFragment.this.showEffectPickerPopup(); }
             @Override public void showLyricSearchPopup(View anchor) { PlayerFragment.this.showLyricSearchPopup(); }
@@ -2097,8 +2089,8 @@ public class PlayerFragment extends BaseFloatFragment {
                 PlayerFragment.this.enterRememberedLyricEffect();
             }
             @Override public boolean isFavorite() { return PlayerFragment.this.isFavorite; }
-            @Override public boolean isBiliSong() { return song != null && song.sourceType == Song.SOURCE_BILI; }
-            @Override public boolean isBiliDownloadEnabled() { return biliDownloadEnabled; }
+            @Override public boolean canDownload() { return com.jingxin.jingxinmusic.util.OfflineSaver.canSave(song); }
+            @Override public boolean isDownloadEnabled() { return downloadEnabled; }
             @Override public void exitPlayerPage() {
                 stopSpectrum();
                 // 正常态直接出栈：不绕 Activity.onBackPressed，避免悬浮判断把“出栈”

@@ -57,18 +57,23 @@ public class LxSourceFragment extends BaseFloatFragment {
             if (getActivity() instanceof HostActivity) requireActivity().onBackPressed();
         });
 
-        // 音质偏好
+        // 音质偏好：无损优先（默认）/ 最高有损优先 / 省流优先
         final LxScriptStore store = LxScriptStore.get(requireContext());
+        Button qLossless = rootView.findViewById(R.id.btn_qlossless);
         Button q320 = rootView.findViewById(R.id.btn_q320);
         Button q128 = rootView.findViewById(R.id.btn_q128);
-        refreshQualityButtons(q320, q128, store.getQualityPref());
+        refreshQualityButtons(qLossless, q320, q128, store.getQualityPref());
+        qLossless.setOnClickListener(v -> {
+            store.setQualityPref(LxScriptStore.PREF_LOSSLESS);
+            refreshQualityButtons(qLossless, q320, q128, LxScriptStore.PREF_LOSSLESS);
+        });
         q320.setOnClickListener(v -> {
             store.setQualityPref("320k");
-            refreshQualityButtons(q320, q128, "320k");
+            refreshQualityButtons(qLossless, q320, q128, "320k");
         });
         q128.setOnClickListener(v -> {
             store.setQualityPref("128k");
-            refreshQualityButtons(q320, q128, "128k");
+            refreshQualityButtons(qLossless, q320, q128, "128k");
         });
 
         // 导入脚本：应用内文件浏览器叠层（同壁纸选择方案）——不依赖系统
@@ -296,11 +301,14 @@ public class LxSourceFragment extends BaseFloatFragment {
         return b;
     }
 
-    private void refreshQualityButtons(Button q320, Button q128, String cur) {
+    private void refreshQualityButtons(Button qLossless, Button q320, Button q128, String cur) {
+        boolean lossless = LxScriptStore.PREF_LOSSLESS.equals(cur);
         boolean is320 = "320k".equals(cur);
+        qLossless.setBackgroundColor(lossless ? 0xFF4CAF50 : 0xFF666666);
         q320.setBackgroundColor(is320 ? 0xFF4CAF50 : 0xFF666666);
+        q128.setBackgroundColor(!lossless && !is320 ? 0xFF4CAF50 : 0xFF666666);
+        qLossless.setTextColor(0xFFFFFFFF);
         q320.setTextColor(0xFFFFFFFF);
-        q128.setBackgroundColor(!is320 ? 0xFF4CAF50 : 0xFF666666);
         q128.setTextColor(0xFFFFFFFF);
     }
 

@@ -106,13 +106,13 @@ public abstract class StagePage {
         void togglePlayOrder();
         void showHistoryDialog(); // 历史键：统一「当前播放 / 播放历史」弹窗（默认落在当前播放）
         void toggleFavorite();
-        void saveBiliOffline();
+        void saveOffline();
         void showSpectrumPicker(View anchor);
         void showEffectPickerPopup(View anchor);
         void showLyricSearchPopup(View anchor);
         void openLyricEffect(); // 歌词动效键：进入歌词动效页（星空等）
         boolean isFavorite();
-        boolean isBiliSong();
+        boolean canDownload();
     void exitPlayerPage(); // 返回键：退出播放页（与旧页语义一致）
     void switchOutfitStyle(); // 装扮键：弹出播放风格选择浮窗（与音效/动效弹窗同格式）
     /** 绝对定位播放（队列索引）：拼贴墙点卡切歌用，默认空实现（旧风格页不走） */
@@ -130,7 +130,7 @@ public abstract class StagePage {
         void onSeekTo(int positionMs);
         void onSeekStop();
         boolean isControlsHidden(); // 当前精简模式态（旧页 controlsHidden，进 V2 时同步）
-        boolean isBiliDownloadEnabled(); // B站下载键可用态（离线保存进行中禁用；默认 true）
+        boolean isDownloadEnabled(); // 下载键可用态（离线保存进行中禁用；默认 true）
         void onV2ControlsTouched(); // V2 内交互：向旧机制上报活动（重置隐藏计时）
     }
 }

@@ -4,11 +4,13 @@ import android.util.Log;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
 
 /**
- * 将封面和歌词内嵌到 m4a 文件的 ISOBMFF 容器中
- * 在 moov.udta.meta.ilst 下写入 covr 和 ©lyr 标签
- * 零第三方依赖，纯字节数组操作
+ * 将封面、歌词、标题、歌手内嵌到 m4a（ISOBMFF）文件的 moov.udta.meta.ilst
+ * 下写入 covr / ©lyr / ©nam / ©ART 标签。
+ * 零第三方依赖，纯字节数组操作；只把 moov 读入内存，音频数据流式拷贝（大文件不占双份内存）。
  */
 public class M4aMetadataWriter {
 
@@ -16,89 +18,95 @@ public class M4aMetadataWriter {
 
     // ©lyr 的4字节标识：0xA9 + "lyr"
     private static final byte[] TAG_LYR = new byte[]{(byte) 0xA9, 'l', 'y', 'r'};
+    // ©nam 标题
+    private static final byte[] TAG_NAM = new byte[]{(byte) 0xA9, 'n', 'a', 'm'};
+    // ©ART 歌手
+    private static final byte[] TAG_ART = new byte[]{(byte) 0xA9, 'A', 'R', 'T'};
+
+    private static final int COPY_BUF = 64 * 1024;
+    private static final long MAX_MOOV = 8L * 1024 * 1024;
 
     /**
-     * 将封面和歌词嵌入 m4a 文件（原地替换）
+     * 将元数据嵌入 m4a 文件（原地替换）
      *
      * @param m4aFile  源m4a文件
      * @param coverJpg 封面JPEG数据，null则不嵌入封面
      * @param lyrics   歌词文本（LRC格式），null则不嵌入歌词
+     * @param title    标题，null/空则不嵌入
+     * @param artist   歌手，null/空则不嵌入
      * @return true=成功
      */
-    public static boolean embedMetadata(File m4aFile, byte[] coverJpg, String lyrics) {
-        if ((coverJpg == null || coverJpg.length == 0) && (lyrics == null || lyrics.isEmpty())) {
-            return true;
-        }
+    public static boolean embed(File m4aFile, byte[] coverJpg, String lyrics,
+                                String title, String artist) {
+        boolean noCover = coverJpg == null || coverJpg.length == 0;
+        boolean noLyric = lyrics == null || lyrics.trim().isEmpty();
+        boolean noTitle = title == null || title.trim().isEmpty();
+        boolean noArtist = artist == null || artist.trim().isEmpty();
+        if (noCover && noLyric && noTitle && noArtist) return true;
 
-        try {
-            byte[] fileBytes = readFile(m4aFile);
-            if (fileBytes == null) return false;
+        File tempFile = new File(m4aFile.getParent(), m4aFile.getName() + ".meta.tmp");
+        try (RandomAccessFile raf = new RandomAccessFile(m4aFile, "r")) {
+            long fileLen = raf.length();
 
-            // 1. 扫描顶层 atom，找到 moov 和 mdat 的位置
-            int moovOffset = -1, moovSize = 0;
-            int mdatOffset = -1;
-
-            int pos = 0;
-            while (pos + 8 <= fileBytes.length) {
-                int size = readInt32BE(fileBytes, pos);
-                String type = readType(fileBytes, pos + 4);
-                if (size <= 0) break;
-
+            // 1. 扫描顶层 atom，定位 moov / mdat
+            long moovOffset = -1, moovSize = 0, mdatOffset = -1;
+            long pos = 0;
+            while (pos + 8 <= fileLen) {
+                raf.seek(pos);
+                int size = raf.readInt();
+                String type = readType(raf);
+                long real = size & 0xFFFFFFFFL;
+                if (real == 1) real = raf.readLong(); // 64 位 largesize
+                if (real < 8) break;
                 if ("moov".equals(type)) {
                     moovOffset = pos;
-                    moovSize = size;
+                    moovSize = real;
                 } else if ("mdat".equals(type)) {
                     mdatOffset = pos;
                 }
-                pos += size;
+                pos += real;
             }
-
             if (moovOffset < 0) {
                 Log.e(TAG, "未找到moov atom");
                 return false;
             }
+            if (moovSize > MAX_MOOV) {
+                Log.e(TAG, "moov 过大: " + moovSize);
+                return false;
+            }
 
-            // 2. 提取 moov 字节
-            byte[] moovBytes = subarray(fileBytes, moovOffset, moovSize);
+            // 2. 只把 moov 读进内存
+            byte[] moovBytes = new byte[(int) moovSize];
+            raf.seek(moovOffset);
+            raf.readFully(moovBytes);
 
             // 3. 构建新的 udta atom
-            byte[] newUdta = buildUdtaAtom(coverJpg, lyrics);
+            byte[] newUdta = buildUdtaAtom(coverJpg, lyrics, title, artist);
 
             // 4. 将 udta 插入/替换到 moov 中
-            int udtaPos = findChildAtom(moovBytes, 8, moovSize, "udta");
+            int udtaPos = findChildAtom(moovBytes, 8, moovBytes.length, "udta");
             byte[] newMoov;
             if (udtaPos >= 0) {
-                // 替换已有 udta
                 int oldUdtaSize = readInt32BE(moovBytes, udtaPos);
                 newMoov = splice(moovBytes, udtaPos, udtaPos + oldUdtaSize, newUdta);
             } else {
-                // 在 moov 末尾追加 udta
-                newMoov = splice(moovBytes, moovSize, moovSize, newUdta);
+                newMoov = splice(moovBytes, moovBytes.length, moovBytes.length, newUdta);
             }
-
-            // 更新 moov size
             writeInt32BE(newMoov, 0, newMoov.length);
 
-            // 5. 计算 moov 大小变化
-            int delta = newMoov.length - moovSize;
-
-            // 6. 如果 moov 在 mdat 前面，修正所有 chunk offset
-            boolean moovBeforeMdat = (mdatOffset >= 0 && moovOffset < mdatOffset);
-            if (moovBeforeMdat && delta != 0) {
+            // 5. moov 在 mdat 前面时才需要修正 chunk offset
+            long delta = newMoov.length - moovSize;
+            if (mdatOffset >= 0 && moovOffset < mdatOffset && delta != 0) {
                 fixChunkOffsets(newMoov, 8, newMoov.length, delta);
             }
 
-            // 7. 重构文件：替换 moov
-            byte[] newFile = splice(fileBytes, moovOffset, moovOffset + moovSize, newMoov);
+            // 6. 流式重构文件：moov 之前原样 → 新 moov → moov 之后原样
+            try (FileOutputStream fos = new FileOutputStream(tempFile)) {
+                copyRange(raf, 0, moovOffset, fos);
+                fos.write(newMoov);
+                copyRange(raf, moovOffset + moovSize, fileLen, fos);
+            }
 
-            // 8. 写入临时文件，成功后替换
-            File tempFile = new File(m4aFile.getParent(), m4aFile.getName() + ".meta.tmp");
-            FileOutputStream fos = new FileOutputStream(tempFile);
-            fos.write(newFile);
-            fos.flush();
-            fos.close();
-
-            // 替换原文件
             if (!m4aFile.delete()) {
                 Log.e(TAG, "删除原文件失败");
                 tempFile.delete();
@@ -108,33 +116,26 @@ public class M4aMetadataWriter {
                 Log.e(TAG, "重命名临时文件失败");
                 return false;
             }
-
             return true;
-
         } catch (Exception e) {
             Log.e(TAG, "嵌入元数据失败: " + e.getMessage());
+            tempFile.delete();
             return false;
         }
     }
 
     // ==================== ISOBMFF atom 构建 ====================
 
-    /**
-     * 构建 udta atom，包含 meta > hdlr + ilst
-     */
-    private static byte[] buildUdtaAtom(byte[] coverJpg, String lyrics) {
-        byte[] metaBytes = buildMetaAtom(coverJpg, lyrics);
-        return boxAtom("udta", metaBytes);
+    /** 构建 udta atom，包含 meta > hdlr + ilst */
+    private static byte[] buildUdtaAtom(byte[] coverJpg, String lyrics, String title, String artist) {
+        return boxAtom("udta", buildMetaAtom(coverJpg, lyrics, title, artist));
     }
 
-    /**
-     * 构建 meta atom（full box: 4字节 ver+flags + children）
-     */
-    private static byte[] buildMetaAtom(byte[] coverJpg, String lyrics) {
+    /** 构建 meta atom（full box: 4字节 ver+flags + children） */
+    private static byte[] buildMetaAtom(byte[] coverJpg, String lyrics, String title, String artist) {
         byte[] hdlr = buildHdlrAtom();
-        byte[] ilst = buildIlstAtom(coverJpg, lyrics);
+        byte[] ilst = buildIlstAtom(coverJpg, lyrics, title, artist);
 
-        // meta = header(8) + ver+flags(4) + hdlr + ilst
         int totalSize = 8 + 4 + hdlr.length + ilst.length;
         byte[] meta = new byte[totalSize];
         writeInt32BE(meta, 0, totalSize);
@@ -145,61 +146,45 @@ public class M4aMetadataWriter {
         return meta;
     }
 
-    /**
-     * 构建 hdlr atom（meta 下必需，handler_type = 'mdir'）
-     */
+    /** 构建 hdlr atom（meta 下必需，handler_type = 'mdir'） */
     private static byte[] buildHdlrAtom() {
         // hdlr: header(8) + ver+flags(4) + pre_defined(4) + handler_type(4) + reserved(12) + name(1)
-        int size = 8 + 4 + 4 + 4 + 12 + 1; // = 33
+        int size = 8 + 4 + 4 + 4 + 12 + 1;
         byte[] hdlr = new byte[size];
         writeInt32BE(hdlr, 0, size);
         writeType(hdlr, 4, "hdlr");
-        // version=0, flags=0 (offset 8-11, already zero)
-        // pre_defined=0 (offset 12-15, already zero)
-        writeType(hdlr, 16, "mdir"); // handler_type
-        // reserved=0 (offset 20-31, already zero)
-        // name="" null-terminated (offset 32 = 0, already zero)
+        writeType(hdlr, 16, "mdir");
         return hdlr;
     }
 
-    /**
-     * 构建 ilst atom，包含 covr 和 ©lyr
-     */
-    private static byte[] buildIlstAtom(byte[] coverJpg, String lyrics) {
-        int count = 0;
-        byte[] covrItem = null, lyrItem = null;
+    /** 构建 ilst atom：covr 封面 / ©lyr 歌词 / ©nam 标题 / ©ART 歌手 */
+    private static byte[] buildIlstAtom(byte[] coverJpg, String lyrics, String title, String artist) {
+        byte[] covrItem = null, lyrItem = null, namItem = null, artItem = null;
 
         if (coverJpg != null && coverJpg.length > 0) {
             covrItem = buildTagItem("covr", 0x0000000D, coverJpg); // type 13 = JPEG
-            count++;
         }
-        if (lyrics != null && !lyrics.isEmpty()) {
-            lyrItem = buildTagItem(TAG_LYR, 0x00000001, lyrics.getBytes()); // type 1 = UTF-8
-            count++;
+        if (lyrics != null && !lyrics.trim().isEmpty()) {
+            lyrItem = buildTagItem(TAG_LYR, 0x00000001, lyrics.getBytes(StandardCharsets.UTF_8));
         }
-
-        if (count == 0) return new byte[8]; // empty ilst
-
-        int childrenSize = (covrItem != null ? covrItem.length : 0) + (lyrItem != null ? lyrItem.length : 0);
-        return boxAtom("ilst", covrItem, lyrItem);
+        if (title != null && !title.trim().isEmpty()) {
+            namItem = buildTagItem(TAG_NAM, 0x00000001, title.getBytes(StandardCharsets.UTF_8));
+        }
+        if (artist != null && !artist.trim().isEmpty()) {
+            artItem = buildTagItem(TAG_ART, 0x00000001, artist.getBytes(StandardCharsets.UTF_8));
+        }
+        if (covrItem == null && lyrItem == null && namItem == null && artItem == null) {
+            return new byte[8];
+        }
+        return boxAtom("ilst", covrItem, lyrItem, namItem, artItem);
     }
 
-    /**
-     * 构建一个 ilst 标签项：[size][tag][data_atom]
-     */
+    /** 构建一个 ilst 标签项：[size][tag][data_atom]（字符串 tag） */
     private static byte[] buildTagItem(String tag, int flags, byte[] payload) {
-        byte[] dataAtom = buildDataAtom(flags, payload);
-        int size = 8 + dataAtom.length;
-        byte[] item = new byte[size];
-        writeInt32BE(item, 0, size);
-        writeType(item, 4, tag);
-        System.arraycopy(dataAtom, 0, item, 8, dataAtom.length);
-        return item;
+        return buildTagItem(tag.getBytes(StandardCharsets.ISO_8859_1), flags, payload);
     }
 
-    /**
-     * 构建一个 ilst 标签项（4字节tag，如 ©lyr）
-     */
+    /** 构建一个 ilst 标签项：[size][tag][data_atom]（4字节 tag） */
     private static byte[] buildTagItem(byte[] tag, int flags, byte[] payload) {
         byte[] dataAtom = buildDataAtom(flags, payload);
         int size = 8 + dataAtom.length;
@@ -210,23 +195,18 @@ public class M4aMetadataWriter {
         return item;
     }
 
-    /**
-     * 构建 data atom：[size]['data'][ver+flags(4)][reserved(4)][payload]
-     */
+    /** 构建 data atom：[size]['data'][ver+flags(4)][reserved(4)][payload] */
     private static byte[] buildDataAtom(int flags, byte[] payload) {
-        int size = 8 + 4 + 4 + payload.length; // header + ver+flags + reserved + payload
+        int size = 8 + 4 + 4 + payload.length;
         byte[] atom = new byte[size];
         writeInt32BE(atom, 0, size);
         writeType(atom, 4, "data");
-        writeInt32BE(atom, 8, flags);   // version(0) + flags
-        // reserved 4 bytes = 0 (already zero)
+        writeInt32BE(atom, 8, flags);
         System.arraycopy(payload, 0, atom, 16, payload.length);
         return atom;
     }
 
-    /**
-     * 构建容器 atom：[size][type][children...]
-     */
+    /** 构建容器 atom：[size][type][children...] */
     private static byte[] boxAtom(String type, byte[]... children) {
         int childrenSize = 0;
         for (byte[] child : children) {
@@ -250,7 +230,7 @@ public class M4aMetadataWriter {
 
     /**
      * 递归修正 moov 内所有 stco/co64 的 offset 值
-     * 当在 moov 前面插入了数据，mdat 位置后移，chunk offset 需要加上 delta
+     * 当 moov 变大导致 mdat 位置后移，chunk offset 需要加上 delta
      */
     private static void fixChunkOffsets(byte[] data, int start, int end, long delta) {
         int pos = start;
@@ -264,8 +244,7 @@ public class M4aMetadataWriter {
                 fixCo64(data, pos, delta);
             } else if (isContainerAtom(type)) {
                 int childStart = pos + 8;
-                // meta 是 full box，多 4 字节 ver+flags
-                if ("meta".equals(type)) childStart += 4;
+                if ("meta".equals(type)) childStart += 4; // full box
                 if (size > 8) {
                     fixChunkOffsets(data, childStart, pos + size, delta);
                 }
@@ -276,10 +255,7 @@ public class M4aMetadataWriter {
         }
     }
 
-    /**
-     * 修正 stco atom 中的偏移量
-     * stco: [size][stco][ver+flags][entry_count][offset1][offset2]...
-     */
+    /** 修正 stco atom 中的偏移量 */
     private static void fixStco(byte[] data, int pos, long delta) {
         try {
             int entryCount = readInt32BE(data, pos + 12);
@@ -294,10 +270,7 @@ public class M4aMetadataWriter {
         }
     }
 
-    /**
-     * 修正 co64 atom 中的偏移量
-     * co64: [size][co64][ver+flags][entry_count][offset1(8bytes)][offset2(8bytes)]...
-     */
+    /** 修正 co64 atom 中的偏移量 */
     private static void fixCo64(byte[] data, int pos, long delta) {
         try {
             int entryCount = readInt32BE(data, pos + 12);
@@ -326,10 +299,7 @@ public class M4aMetadataWriter {
 
     // ==================== atom 查找 ====================
 
-    /**
-     * 在指定范围内查找直接子 atom
-     * @return 子 atom 在 data 中的起始位置，-1=未找到
-     */
+    /** 在指定范围内查找直接子 atom；返回起始位置，-1=未找到 */
     private static int findChildAtom(byte[] data, int start, int end, String targetType) {
         int pos = start;
         while (pos + 8 <= end) {
@@ -342,38 +312,31 @@ public class M4aMetadataWriter {
         return -1;
     }
 
-    // ==================== 字节数组工具 ====================
+    // ==================== 文件流工具 ====================
 
-    /** 读取文件到 byte[] */
-    private static byte[] readFile(File file) {
-        try {
-            java.io.FileInputStream fis = new java.io.FileInputStream(file);
-            byte[] data = new byte[(int) file.length()];
-            int read = 0;
-            while (read < data.length) {
-                int n = fis.read(data, read, data.length - read);
-                if (n <= 0) break;
-                read += n;
-            }
-            fis.close();
-            return data;
-        } catch (Exception e) {
-            Log.e(TAG, "读取文件失败: " + e.getMessage());
-            return null;
+    private static String readType(RandomAccessFile raf) throws Exception {
+        byte[] b = new byte[4];
+        raf.readFully(b);
+        return new String(b);
+    }
+
+    /** 把 [from, to) 流式拷贝到输出（不整体载入内存） */
+    private static void copyRange(RandomAccessFile raf, long from, long to, FileOutputStream os)
+            throws Exception {
+        raf.seek(from);
+        byte[] buf = new byte[COPY_BUF];
+        long remaining = to - from;
+        while (remaining > 0) {
+            int n = raf.read(buf, 0, (int) Math.min(buf.length, remaining));
+            if (n <= 0) break;
+            os.write(buf, 0, n);
+            remaining -= n;
         }
     }
 
-    /** 提取子数组 */
-    private static byte[] subarray(byte[] src, int offset, int length) {
-        byte[] dst = new byte[length];
-        System.arraycopy(src, offset, dst, 0, length);
-        return dst;
-    }
+    // ==================== 字节数组工具 ====================
 
-    /**
-     * 替换/插入：将 src 中 [from, to) 替换为 replacement
-     * 如果 from==to，则是插入
-     */
+    /** 替换/插入：将 src 中 [from, to) 替换为 replacement；from==to 时是插入 */
     private static byte[] splice(byte[] src, int from, int to, byte[] replacement) {
         int newLen = src.length - (to - from) + replacement.length;
         byte[] result = new byte[newLen];
@@ -383,7 +346,6 @@ public class M4aMetadataWriter {
         return result;
     }
 
-    /** 读大端序 32 位整数 */
     private static int readInt32BE(byte[] data, int offset) {
         return ((data[offset] & 0xFF) << 24)
                 | ((data[offset + 1] & 0xFF) << 16)
@@ -391,7 +353,6 @@ public class M4aMetadataWriter {
                 | (data[offset + 3] & 0xFF);
     }
 
-    /** 写大端序 32 位整数 */
     private static void writeInt32BE(byte[] data, int offset, int value) {
         data[offset] = (byte) (value >> 24);
         data[offset + 1] = (byte) (value >> 16);
@@ -399,7 +360,6 @@ public class M4aMetadataWriter {
         data[offset + 3] = (byte) value;
     }
 
-    /** 读大端序 64 位整数 */
     private static long readInt64BE(byte[] data, int offset) {
         return ((long) (data[offset] & 0xFF) << 56)
                 | ((long) (data[offset + 1] & 0xFF) << 48)
@@ -411,7 +371,6 @@ public class M4aMetadataWriter {
                 | (long) (data[offset + 7] & 0xFF);
     }
 
-    /** 写大端序 64 位整数 */
     private static void writeInt64BE(byte[] data, int offset, long value) {
         data[offset] = (byte) (value >> 56);
         data[offset + 1] = (byte) (value >> 48);
@@ -423,14 +382,12 @@ public class M4aMetadataWriter {
         data[offset + 7] = (byte) value;
     }
 
-    /** 读 4 字节 atom 类型为字符串 */
     private static String readType(byte[] data, int offset) {
-        return new String(data, offset, 4);
+        return new String(data, offset, 4, StandardCharsets.ISO_8859_1);
     }
 
-    /** 写 4 字节字符串为 atom 类型 */
     private static void writeType(byte[] data, int offset, String type) {
-        byte[] bytes = type.getBytes();
+        byte[] bytes = type.getBytes(StandardCharsets.ISO_8859_1);
         System.arraycopy(bytes, 0, data, offset, 4);
     }
 }

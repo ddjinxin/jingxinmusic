@@ -21,7 +21,8 @@ public final class LxScriptStore {
 
     private static final String PREFS = "lx_source";
     private static final String KEY_ACTIVE = "active_script";
-    private static final String KEY_QUALITY = "quality_pref"; // "320k"（默认，失败降128k）/ "128k"
+    private static final String KEY_QUALITY = "quality_pref"; // "lossless" / "320k"（默认）/ "128k"
+    public static final String PREF_LOSSLESS = "lossless";
     private static final String KEY_MIGRATED = "migrated_builtin";
     private static final String KEY_SOURCES = "script_sources"; // "脚本文件|kw,wy" 握手能力快照
     private static final String KEY_DEAD = "script_dead_sources"; // "脚本文件|kw,tx|ts" 脚本后端域名失效快照（含写入时间戳）
@@ -164,19 +165,34 @@ public final class LxScriptStore {
         return f.exists() ? parseInfo(f) : null;
     }
 
-    /** 默认音质偏好："320k"（优先320k，失败自动降128k）或 "128k"（优先128k） */
+    /**
+     * 默认音质偏好。默认 lossless（无损优先逐档降：flac→flac24bit→320k→128k）。
+     * 注意：老用户已存过偏好（320k/128k）的保持原值，升级不改变其选择；
+     * 未存过偏好的新用户/新装机才是无损优先。
+     */
     public String getQualityPref() {
-        return prefs().getString(KEY_QUALITY, "320k");
+        return prefs().getString(KEY_QUALITY, PREF_LOSSLESS);
     }
 
     public void setQualityPref(String quality) {
-        prefs().edit().putString(KEY_QUALITY, "320k".equals(quality) ? "320k" : "128k").apply();
+        prefs().edit().putString(KEY_QUALITY,
+                PREF_LOSSLESS.equals(quality) || "320k".equals(quality) || "128k".equals(quality)
+                        ? quality : PREF_LOSSLESS).apply();
     }
 
-    /** 按偏好展开音质尝试序列（与脚本声明能力取交集由运行时负责） */
+    /**
+     * 按偏好展开音质尝试序列（与脚本声明能力取交集由调用方负责）。
+     * lossless：flac24bit → flac → 320k → 128k（从协议最高档逐级降，Hi-Res 也拿得到）；
+     * 320k：最高有损优先；128k：省流优先（失败仍上探高档兑底）。
+     */
     public List<String> qualityOrder() {
         List<String> order = new ArrayList<>();
-        if ("128k".equals(getQualityPref())) {
+        if (PREF_LOSSLESS.equals(getQualityPref())) {
+            order.add("flac24bit");
+            order.add("flac");
+            order.add("320k");
+            order.add("128k");
+        } else if ("128k".equals(getQualityPref())) {
             order.add("128k");
             order.add("320k");
         } else {

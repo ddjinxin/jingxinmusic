@@ -255,7 +255,7 @@ public class ImmersivePageV2 extends StagePage {
             @Override public void onFavorite() {
                 if (actions != null) { actions.toggleFavorite(); syncControlExtras(); notifyActivity(); }
             }
-            @Override public void onDownload() { if (actions != null) actions.saveBiliOffline(); notifyActivity(); }
+            @Override public void onDownload() { if (actions != null) actions.saveOffline(); notifyActivity(); }
         });
 
         tb.setListener(new PlayerSideBar.Listener() {
@@ -774,9 +774,9 @@ public class ImmersivePageV2 extends StagePage {
         if (actions != null) {
             control.setFavorite(actions.isFavorite());
             controlL.setFavorite(actions.isFavorite());
-            control.setDownloadVisible(actions.isBiliSong());
-            controlL.setDownloadVisible(actions.isBiliSong());
-            boolean dlEnabled = actions.isBiliDownloadEnabled();
+            control.setDownloadVisible(actions.canDownload());
+            controlL.setDownloadVisible(actions.canDownload());
+            boolean dlEnabled = actions.isDownloadEnabled();
             control.setDownloadEnabled(dlEnabled);
             controlL.setDownloadEnabled(dlEnabled);
         }
